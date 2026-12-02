@@ -121,6 +121,16 @@ export class NoticeService {
     if (!this.config?.enabled || !this.config.logger.enabled) {
       return;
     }
+    // Keep retry diagnostics in the normal logs, regardless of notice level.
+    if (
+      event.args.some(
+        arg =>
+          arg &&
+          typeof arg === 'object' &&
+          (arg as { notify?: boolean }).notify === false
+      )
+    )
+      return;
 
     const content = this.formatLoggerEvent(event);
 

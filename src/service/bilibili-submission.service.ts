@@ -335,7 +335,10 @@ export class BilibiliSubmissionService {
    * 处理投稿（由 Processor 调用）
    * 支持断点续传
    */
-  async processSubmission(submissionId: string): Promise<void> {
+  async processSubmission(
+    submissionId: string,
+    finalAttempt = true
+  ): Promise<void> {
     const submission = await this.submissionRepository.findById(submissionId);
     if (!submission) {
       throw new Error(`Submission not found: ${submissionId}`);
@@ -607,16 +610,16 @@ export class BilibiliSubmissionService {
       const rawErrorMessage =
         error instanceof Error ? error.message : String(error);
       const errorMessage = this.truncateErrorMessage(rawErrorMessage);
-      this.logger.error('Submission failed', {
-        submissionId,
-        error: errorMessage,
-      });
+      const failureStatus = finalAttempt
+        ? SubmissionStatus.FAILED
+        : SubmissionStatus.PENDING;
 
       // 本地失败不等于 B 站没有稿件：稿件可能已经创建/编辑成功，只是后续
       // 步骤（合并、清理、写库）失败了。落库前先和 B 站对一次账。
       const reconciled = await this.reconcileArchiveAfterFailure(
         submissionId,
-        errorMessage
+        errorMessage,
+        failureStatus
       );
 
       if (!reconciled) {
@@ -624,7 +627,7 @@ export class BilibiliSubmissionService {
         try {
           await this.submissionRepository.updateStatus(
             submissionId,
-            SubmissionStatus.FAILED,
+            failureStatus,
             errorMessage
           );
         } catch (statusError) {
@@ -642,7 +645,7 @@ export class BilibiliSubmissionService {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }
 
-      throw error;
+      if (reconciled !== SubmissionStatus.COMPLETED) throw error;
     }
   }
 
@@ -656,15 +659,16 @@ export class BilibiliSubmissionService {
    */
   private async reconcileArchiveAfterFailure(
     submissionId: string,
-    errorMessage: string
-  ): Promise<boolean> {
+    errorMessage: string,
+    failureStatus: SubmissionStatus
+  ): Promise<SubmissionStatus | undefined> {
     const current = await this.submissionRepository.findById(submissionId);
     if (!current) {
-      return false;
+      return;
     }
     const avid = Number(current.avid || 0);
     if (!current.bvid && (!Number.isFinite(avid) || avid <= 0)) {
-      return false;
+      return;
     }
 
     const archive = await this.uploadService.getArchiveInfo({
@@ -672,7 +676,7 @@ export class BilibiliSubmissionService {
       avid: Number.isFinite(avid) && avid > 0 ? avid : undefined,
     });
     if (!archive) {
-      return false;
+      return;
     }
 
     const expectedParts = Math.max(
@@ -689,18 +693,21 @@ export class BilibiliSubmissionService {
           bvid: archive.bvid,
           localParts: expectedParts,
           remoteParts: archive.videos,
+          notify: false,
           error: errorMessage,
         }
       );
-      return true;
+      return SubmissionStatus.COMPLETED;
     }
 
     const message = this.truncateErrorMessage(
-      `B站稿件 ${archive.bvid} 已存在，线上 ${archive.videos}/${expectedParts || '?'} 个分P；本次失败：${errorMessage}`
+      `B站稿件 ${archive.bvid} 已存在，线上 ${archive.videos}/${
+        expectedParts || '?'
+      } 个分P；本次失败：${errorMessage}`
     );
     await this.submissionRepository.updateStatus(
       submissionId,
-      SubmissionStatus.FAILED,
+      failureStatus,
       message
     );
     this.logger.warn(
@@ -710,9 +717,10 @@ export class BilibiliSubmissionService {
         bvid: archive.bvid,
         localParts: expectedParts,
         remoteParts: archive.videos,
+        notify: false,
       }
     );
-    return true;
+    return failureStatus;
   }
 
   private truncateErrorMessage(message: string): string {
@@ -1492,9 +1500,8 @@ export class BilibiliSubmissionService {
       } catch (strictError) {
         const stderr =
           (strictError as Error & { stderr?: string })?.stderr || '';
-        const retryable = /Non-monotonic DTS|out of order|Error muxing a packet/i.test(
-          stderr
-        );
+        const retryable =
+          /Non-monotonic DTS|out of order|Error muxing a packet/i.test(stderr);
         if (!retryable) {
           throw strictError;
         }

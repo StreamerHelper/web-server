@@ -82,6 +82,19 @@ const BILIBILI_API_TIMEOUT_MS = 30_000;
 const BILIBILI_LINE_PROBE_TIMEOUT_MS = 8_000;
 const BILIBILI_UPLOAD_CHUNK_TIMEOUT_MS = 5 * 60_000;
 
+type UploadLine = (typeof UPLOAD_LINES)[number];
+class UploadCertificateError extends Error {}
+const certificateErrors = new Set([
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'CERT_REVOKED',
+]);
+
 interface PreuploadResult {
   chunkSize: number;
   auth: string;
@@ -139,6 +152,17 @@ export class BilibiliUploadService {
       if (controller.signal.aborted) {
         throw new Error(
           `Bilibili request timed out after ${timeoutMs}ms: ${label}`
+        );
+      }
+      const code = (error as { cause?: { code?: string } })?.cause?.code;
+      // Only UPOS data-plane requests can be fixed by switching lines.
+      if (
+        code &&
+        certificateErrors.has(code) &&
+        new Headers(init.headers).has('X-Upos-Auth')
+      ) {
+        throw new UploadCertificateError(
+          `UPOS ${new URL(String(input)).hostname}: ${code}`
         );
       }
       throw error;
@@ -211,9 +235,7 @@ export class BilibiliUploadService {
         return null;
       }
 
-      const pages = Array.isArray(payload.data.pages)
-        ? payload.data.pages
-        : [];
+      const pages = Array.isArray(payload.data.pages) ? payload.data.pages : [];
       const durationMs = Math.round(
         pages.reduce((total, page) => total + Number(page.duration || 0), 0) *
           1000
@@ -261,8 +283,7 @@ export class BilibiliUploadService {
     const cookies = credential.cookies as Record<string, string>;
 
     // 1. 探测最优线路
-    const line = await this.probeLine();
-    this.logger.info('Selected upload line', { line: line.name });
+    const lines = await this.probeLines();
 
     // 2. 上传所有视频分 P
     const uploadedParts: BilibiliUploadedPart[] = [];
@@ -274,7 +295,9 @@ export class BilibiliUploadService {
       });
 
       // 2.1 分片上传
-      const uploadResult = await this.uploadPart(part, line, cookies);
+      const uploadResult = await this.withUploadLines(lines, line =>
+        this.uploadPart(part, line, cookies)
+      );
       uploadedParts.push({
         title: part.title,
         filename: uploadResult.filename,
@@ -307,7 +330,7 @@ export class BilibiliUploadService {
   /**
    * 线路探测
    */
-  private async probeLine(): Promise<(typeof UPLOAD_LINES)[0]> {
+  private async probeLines(): Promise<UploadLine[]> {
     const lines: Array<{ name: string; query: string; responseTime: number }> =
       [];
 
@@ -315,16 +338,19 @@ export class BilibiliUploadService {
       const url = `https://upos-cs-upcdn${line.name}.bilivideo.com/OK`;
       try {
         const startTime = Date.now();
-        await this.fetchWithTimeout(
+        const response = await this.fetchWithTimeout(
           url,
           { method: 'GET' },
           BILIBILI_LINE_PROBE_TIMEOUT_MS,
           `probe upload line ${line.name}`
         );
+        await response.body?.cancel();
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const responseTime = Date.now() - startTime;
         lines.push({ name: line.name, query: line.query, responseTime });
       } catch (error) {
         this.logger.warn('Line probe failed', {
+          notify: false,
           line: line.name,
           error: error instanceof Error ? error.message : String(error),
         });
@@ -332,12 +358,35 @@ export class BilibiliUploadService {
     }
 
     if (lines.length === 0) {
-      // 如果所有线路探测失败，使用默认线路
-      return UPLOAD_LINES[0];
+      throw new Error('No Bilibili upload line passed the HTTPS probe');
     }
 
     lines.sort((a, b) => a.responseTime - b.responseTime);
-    return lines[0];
+    return lines.map(({ name, query }) => ({ name, query }));
+  }
+
+  private async withUploadLines<T>(
+    lines: UploadLine[],
+    upload: (line: UploadLine) => Promise<T>
+  ): Promise<T> {
+    for (const [i, line] of lines.entries()) {
+      try {
+        return await upload(line);
+      } catch (error) {
+        if (!(error instanceof UploadCertificateError)) throw error;
+        if (i + 1 === lines.length)
+          throw new Error(
+            `No remaining upload line after ${line.name}: ${error.message}`
+          );
+        this.logger.warn('Retrying current video part on another upload line', {
+          notify: false,
+          line: line.name,
+          nextLine: lines[i + 1].name,
+          error: error.message,
+        });
+      }
+    }
+    throw new Error('No Bilibili upload line available');
   }
 
   /**
@@ -357,8 +406,17 @@ export class BilibiliUploadService {
     }
 
     const cookies = credential.cookies as Record<string, string>;
-    const line = await this.probeLine();
+    return this.withUploadLines(await this.probeLines(), line =>
+      this.uploadLocalPartOnLine(localPath, part, line, cookies)
+    );
+  }
 
+  private async uploadLocalPartOnLine(
+    localPath: string,
+    part: VideoPart,
+    line: UploadLine,
+    cookies: Record<string, string>
+  ) {
     this.logger.info('Uploading from local file', {
       localPath,
       line: line.name,
@@ -403,7 +461,7 @@ export class BilibiliUploadService {
         chunkSize,
         chunkStream,
         preupload.auth
-      );
+      ).finally(() => chunkStream.destroy());
 
       parts.push({ partNumber: i + 1, eTag });
 

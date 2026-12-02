@@ -34,19 +34,30 @@ export class BilibiliSubmissionProcessor implements IProcessor {
   @Logger()
   private logger: ILogger;
 
-  async execute(data: BilibiliSubmissionJobData) {
+  async execute(
+    data: BilibiliSubmissionJobData,
+    job: Parameters<IProcessor['execute']>[1]
+  ) {
     const { submissionId } = data;
+    const attempt = job.attemptsMade + 1;
+    const maxAttempts = job.opts.attempts || 1;
+    const finalAttempt = attempt >= maxAttempts;
 
     this.logger.info('Processing bilibili submission job', { submissionId });
 
     try {
-      await this.submissionService.processSubmission(submissionId);
-      await this.rhythmService.queueNextForSubmission(submissionId).catch(error => {
-        this.logger.error('Failed to schedule next segmented submission', {
-          submissionId,
-          error: error instanceof Error ? error.message : String(error),
+      await this.submissionService.processSubmission(
+        submissionId,
+        finalAttempt
+      );
+      await this.rhythmService
+        .queueNextForSubmission(submissionId)
+        .catch(error => {
+          this.logger.error('Failed to schedule next segmented submission', {
+            submissionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
 
       this.logger.info('Bilibili submission job completed', { submissionId });
 
@@ -58,13 +69,20 @@ export class BilibiliSubmissionProcessor implements IProcessor {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
 
-      this.logger.error('Bilibili submission job failed', {
+      const detail = {
         submissionId,
+        attempt,
+        maxAttempts,
         error: errorMessage,
-      });
-
-      // 不抛出错误，让 BullMQ 根据配置决定是否重试
-      // 重试逻辑由 service 层的 retryCount 控制
+      };
+      if (finalAttempt) {
+        this.logger.error('Bilibili submission job failed', detail);
+      } else {
+        this.logger.warn('Bilibili submission will retry', {
+          ...detail,
+          notify: false,
+        });
+      }
       throw error;
     }
   }

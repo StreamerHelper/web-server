@@ -21,10 +21,12 @@ describe('BilibiliUploadService streaming uploads', () => {
         },
       }),
     };
-    service.probeLine = jest.fn().mockResolvedValue({
-      name: 'bldsa',
-      query: 'zone=cs',
-    });
+    service.probeLines = jest.fn().mockResolvedValue([
+      {
+        name: 'bldsa',
+        query: 'zone=cs',
+      },
+    ]);
     service.preupload = jest.fn().mockResolvedValue({
       chunkSize: 4,
       auth: 'upos-auth',
@@ -113,6 +115,70 @@ describe('BilibiliUploadService streaming uploads', () => {
     }
   });
 
+  it.each(['recover', 'exhaust', 'non-tls'])(
+    'limits failover to this part: %s',
+    async mode => {
+      const service = createService();
+      const lines = [
+        { name: 'bldsa', query: 'a' },
+        { name: 'tx', query: 'b' },
+      ];
+      service.probeLines.mockResolvedValue(lines);
+      const tempDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'bili-failover-')
+      );
+      const localPath = path.join(tempDir, 'P2');
+      await fs.writeFile(localPath, 'abcdefgh');
+      service.preupload.mockImplementation(async (_title, _size, line) => ({
+        endpoint: line.name + '.example.com',
+        chunkSize: 4,
+        auth: 'secret',
+        bizId: 1,
+        uposUri: 'upos://P2.mkv',
+      }));
+      const requests: string[] = [];
+      const mock = jest
+        .spyOn(global, 'fetch')
+        .mockImplementation(async (input, init) => {
+          const url = new URL(String(input));
+          const buffers = [];
+          for await (const chunk of init.body as any) buffers.push(chunk);
+          requests.push(url.hostname + ':' + Buffer.concat(buffers).toString());
+          if (
+            url.searchParams.get('chunk') === '1' &&
+            (mode === 'exhaust' || url.hostname.startsWith('bldsa'))
+          ) {
+            throw Object.assign(new Error('fetch failed'), {
+              cause: {
+                code: mode === 'non-tls' ? 'ECONNRESET' : 'CERT_HAS_EXPIRED',
+              },
+            });
+          }
+          return new Response(null, { status: 200 });
+        });
+      try {
+        const upload = service.uploadPartFromLocal(localPath, { title: 'P2' });
+        if (mode === 'recover')
+          await expect(upload).resolves.toEqual({ filename: 'P2', cid: 1 });
+        else
+          await expect(upload).rejects.toThrow(
+            mode === 'exhaust' ? 'CERT_HAS_EXPIRED' : 'fetch failed'
+          );
+        const calls = ['bldsa.example.com:abcd', 'bldsa.example.com:efgh'];
+        if (mode !== 'non-tls')
+          calls.push('tx.example.com:abcd', 'tx.example.com:efgh');
+        expect(requests).toEqual(calls);
+        expect(service.getUploadId).toHaveBeenCalledTimes(calls.length / 2);
+        expect(service.mergeChunks).toHaveBeenCalledTimes(
+          mode === 'recover' ? 1 : 0
+        );
+      } finally {
+        mock.mockRestore();
+        await fs.rm(tempDir, { recursive: true, force: true });
+      }
+    }
+  );
+
   it('aborts stalled upload requests and destroys their streams', async () => {
     jest.useFakeTimers();
     const service = createService();
@@ -186,9 +252,7 @@ describe('BilibiliUploadService archive reconciliation', () => {
     const info = await service.getArchiveInfo({ bvid: 'BV1xx411c7mD' });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0][0])).toContain(
-      'bvid=BV1xx411c7mD'
-    );
+    expect(String(fetchMock.mock.calls[0][0])).toContain('bvid=BV1xx411c7mD');
     expect(info).toEqual({
       bvid: 'BV1xx411c7mD',
       avid: 42,

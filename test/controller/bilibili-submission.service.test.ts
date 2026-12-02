@@ -3,6 +3,7 @@ jest.mock('nanoid', () => ({
 }));
 
 import { BilibiliSubmissionService } from '../../src/service/bilibili-submission.service';
+import { BilibiliSubmissionProcessor } from '../../src/processor/bilibili-submission.processor';
 import { SubmissionTemplateService } from '../../src/service/submission-template.service';
 import {
   PartStatus,
@@ -77,6 +78,61 @@ describe('BilibiliSubmissionService title handling', () => {
     service.submissionTemplateService = createTemplateService();
     return service;
   };
+
+  it.each([0, 1, 2])(
+    'pushes an error only on the last queue attempt: %s',
+    async attemptsMade => {
+      const processor = new BilibiliSubmissionProcessor() as any;
+      const service = createService();
+      service.submissionRepository.findById.mockResolvedValue({
+        id: 's',
+        jobId: 'j',
+        parts: [],
+        totalParts: 1,
+      });
+      service.normalizeSubmissionParts = () => {
+        throw new Error('broken part');
+      };
+      processor.submissionService = service;
+      processor.logger = service.logger;
+      await expect(
+        processor.execute(
+          { submissionId: 's' },
+          { attemptsMade, opts: { attempts: 3 } }
+        )
+      ).rejects.toThrow('broken part');
+      expect(service.submissionRepository.updateStatus).toHaveBeenCalledWith(
+        's',
+        attemptsMade === 2 ? SubmissionStatus.FAILED : SubmissionStatus.PENDING,
+        'broken part'
+      );
+      expect(service.logger.error).toHaveBeenCalledTimes(
+        attemptsMade === 2 ? 1 : 0
+      );
+    }
+  );
+
+  it('does not retry or notify when reconciled as already published', async () => {
+    const service = createService();
+    service.submissionRepository.findById.mockResolvedValue({
+      id: 's',
+      bvid: 'BV1',
+      jobId: 'j',
+      parts: [],
+      totalParts: 1,
+    });
+    service.normalizeSubmissionParts = () => {
+      throw new Error('local failure');
+    };
+    service.uploadService.getArchiveInfo = jest
+      .fn()
+      .mockResolvedValue({ videos: 1 });
+    await expect(service.processSubmission('s')).resolves.toBeUndefined();
+    expect(
+      service.submissionRepository.completeSubmission
+    ).toHaveBeenCalledWith('s');
+    expect(service.logger.error).not.toHaveBeenCalled();
+  });
 
   it('uses streamer template defaults when explicit title metadata is omitted', async () => {
     const service = createService();
@@ -709,21 +765,23 @@ describe('BilibiliSubmissionService title handling', () => {
     service.getMaxMergedPartFileSizeBytes = jest.fn(() => 100);
     service.downloadAndMergeSegments = jest
       .fn()
-      .mockImplementation(async (keys: string[], _tempDir: string, partIndex: number) => {
-        if (partIndex === 2 && keys.length === 4) {
+      .mockImplementation(
+        async (keys: string[], _tempDir: string, partIndex: number) => {
+          if (partIndex === 2 && keys.length === 4) {
+            return {
+              filePath: '/tmp/part_2_oversized.mkv',
+              duration: 40000,
+              fileSize: 250,
+            };
+          }
+
           return {
-            filePath: '/tmp/part_2_oversized.mkv',
-            duration: 40000,
-            fileSize: 250,
+            filePath: `/tmp/part_${partIndex}_${keys.length}.mkv`,
+            duration: keys.length * 10000,
+            fileSize: 90,
           };
         }
-
-        return {
-          filePath: `/tmp/part_${partIndex}_${keys.length}.mkv`,
-          duration: keys.length * 10000,
-          fileSize: 90,
-        };
-      });
+      );
     service.uploadService.uploadPartFromLocal
       .mockResolvedValueOnce({
         filename: 'completed-before-split',

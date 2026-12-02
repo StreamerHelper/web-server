@@ -138,6 +138,7 @@ describe('NoticeService', () => {
     service.registerChannel({ name: 'test', send });
 
     service.start();
+    appLogger.error('attempt diagnostic only', { notify: false });
     appLogger.warn('warning is below the configured notice level');
     appLogger.error('recording failed', { jobId: 'job-1' });
     await new Promise(resolve => setImmediate(resolve));
