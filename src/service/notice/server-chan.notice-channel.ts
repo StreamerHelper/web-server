@@ -70,22 +70,53 @@ export class ServerChanNoticeChannel implements NoticeChannel {
   }
 }
 
+const SERVERCHAN_MAX_KEY_PATTERN = /^scx-([1-9][0-9]{0,19})-(.+)$/;
+const SERVERCHAN_3_KEY_PATTERN = /^sctp(\d+)t/;
+
 export function resolveServerChanEndpoint(
   sendKey: string,
   endpoint = ''
 ): string {
-  const encodedSendKey = encodeURIComponent(sendKey);
-  const uidMatch = /^sctp(\d+)t/i.exec(sendKey);
-  const uid = uidMatch?.[1] || '';
-
-  if (endpoint) {
-    return endpoint
-      .replace(/\{sendKey\}/g, encodedSendKey)
-      .replace(/\{uid\}/g, uid);
+  const normalizedSendKey = sendKey.trim();
+  if (!normalizedSendKey) {
+    throw new Error('ServerChan SendKey must not be empty');
   }
 
-  if (uid) {
+  const encodedSendKey = encodeURIComponent(normalizedSendKey);
+  const normalizedEndpoint = endpoint.trim();
+
+  if (normalizedSendKey.startsWith('scx-')) {
+    const maxMatch = SERVERCHAN_MAX_KEY_PATTERN.exec(normalizedSendKey);
+    if (!maxMatch) {
+      throw new Error('Invalid ServerChan Max SendKey format');
+    }
+    const uid = maxMatch[1];
+    if (normalizedEndpoint) {
+      return normalizedEndpoint
+        .replace(/\{sendKey\}/g, encodedSendKey)
+        .replace(/\{uid\}/g, uid);
+    }
+    return `https://${uid}.max.ft07.com/${encodedSendKey}.send`;
+  }
+
+  if (normalizedSendKey.startsWith('sctp')) {
+    const sctpMatch = SERVERCHAN_3_KEY_PATTERN.exec(normalizedSendKey);
+    if (!sctpMatch) {
+      throw new Error('Invalid ServerChan 3 SendKey format');
+    }
+    const uid = sctpMatch[1];
+    if (normalizedEndpoint) {
+      return normalizedEndpoint
+        .replace(/\{sendKey\}/g, encodedSendKey)
+        .replace(/\{uid\}/g, uid);
+    }
     return `https://${uid}.push.ft07.com/send/${encodedSendKey}.send`;
+  }
+
+  if (normalizedEndpoint) {
+    return normalizedEndpoint
+      .replace(/\{sendKey\}/g, encodedSendKey)
+      .replace(/\{uid\}/g, '');
   }
 
   return `https://sctapi.ftqq.com/${encodedSendKey}.send`;

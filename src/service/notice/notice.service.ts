@@ -150,20 +150,29 @@ export class NoticeService {
       return;
     }
 
-    if (!serverChan.sendKey) {
+    if (!serverChan.sendKey?.trim()) {
       this.internalLogger?.warn(
         'ServerChan notice channel is enabled without a SendKey'
       );
       return;
     }
 
-    this.registerChannel(
-      new ServerChanNoticeChannel({
-        sendKey: serverChan.sendKey,
-        endpoint: serverChan.endpoint,
-        timeoutMs: serverChan.timeoutMs,
-      })
-    );
+    try {
+      this.registerChannel(
+        new ServerChanNoticeChannel({
+          sendKey: serverChan.sendKey,
+          endpoint: serverChan.endpoint,
+          timeoutMs: serverChan.timeoutMs,
+        })
+      );
+    } catch (error) {
+      this.internalLogger?.warn(
+        'Failed to initialize ServerChan notice channel',
+        {
+          error: error instanceof Error ? error.message : String(error),
+        }
+      );
+    }
   }
 
   private attachLoggerTransports(): void {

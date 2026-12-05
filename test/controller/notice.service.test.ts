@@ -152,6 +152,31 @@ describe('NoticeService', () => {
     );
     await service.stop();
   });
+
+  it('logs a warning without leaking SendKey when ServerChan config has an invalid scx- key', async () => {
+    const service = createNoticeService() as any;
+    const invalidKey = 'scx-0-SecretPart123';
+    service.config.logger.enabled = false;
+    service.config.channels.serverChan = {
+      enabled: true,
+      sendKey: invalidKey,
+      endpoint: '',
+      timeoutMs: 10000,
+    };
+
+    expect(() => service.start()).not.toThrow();
+    expect(service.internalLogger.warn).toHaveBeenCalled();
+    const warnPayload = JSON.stringify(service.internalLogger.warn.mock.calls);
+    expect(warnPayload).not.toContain(invalidKey);
+
+    const result = await service.send({
+      title: 'Test',
+      content: 'Should not send via invalid channel',
+    });
+    expect(result.delivered).toEqual([]);
+    expect(result.failed).toEqual([]);
+    await service.stop();
+  });
 });
 
 describe('NoticeLoggerTransport', () => {
@@ -180,7 +205,7 @@ describe('ServerChanNoticeChannel', () => {
       text: jest.fn().mockResolvedValue('{"code":0,"message":"success"}'),
     });
     const channel = new ServerChanNoticeChannel(
-      { sendKey: 'SCT_test_key' },
+      { sendKey: 'SCT12345TAbCdEf' },
       fetcher as any
     );
 
@@ -192,17 +217,169 @@ describe('ServerChanNoticeChannel', () => {
     });
 
     expect(fetcher).toHaveBeenCalledWith(
-      'https://sctapi.ftqq.com/SCT_test_key.send',
-      expect.objectContaining({ method: 'POST' })
+      'https://sctapi.ftqq.com/SCT12345TAbCdEf.send',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        },
+      })
     );
     const body = fetcher.mock.calls[0][1].body as URLSearchParams;
     expect(body.get('title')).toBe('Test notice');
     expect(body.get('desp')).toContain('Test content');
   });
 
+  it('posts to the ServerChan Max endpoint with case preserved', async () => {
+    const fetcher = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: jest.fn().mockResolvedValue('{"code":0,"message":"success"}'),
+    });
+    const sendKey = 'scx-12345-AbCdEfGhIjKlMnOpQrStUvWx';
+    const channel = new ServerChanNoticeChannel(
+      { sendKey: `  ${sendKey}  ` },
+      fetcher as any
+    );
+
+    await channel.send({
+      title: 'Max notice',
+      content: 'Max content',
+      level: 'warn',
+      timestamp: new Date('2026-07-24T12:00:00.000Z'),
+    });
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        },
+      })
+    );
+    const body = fetcher.mock.calls[0][1].body as URLSearchParams;
+    expect(body.get('title')).toBe('Max notice');
+    expect(body.get('desp')).toContain('Max content');
+  });
+
+  it('posts to the ServerChan 3 endpoint for sctp SendKeys', async () => {
+    const fetcher = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: jest.fn().mockResolvedValue('{"code":0,"message":"success"}'),
+    });
+    const channel = new ServerChanNoticeChannel(
+      { sendKey: 'sctp12345tAbCdEf' },
+      fetcher as any
+    );
+
+    await channel.send({
+      title: 'SC3 notice',
+      content: 'SC3 content',
+      level: 'info',
+      timestamp: new Date('2026-07-24T12:00:00.000Z'),
+    });
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'https://12345.push.ft07.com/send/sctp12345tAbCdEf.send',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        },
+      })
+    );
+    const body = fetcher.mock.calls[0][1].body as URLSearchParams;
+    expect(body.get('title')).toBe('SC3 notice');
+    expect(body.get('desp')).toContain('SC3 content');
+  });
+
+  it('derives the ServerChan Max endpoint from an scx- SendKey with case preserved', () => {
+    expect(
+      resolveServerChanEndpoint('scx-12345-AbCdEfGhIjKlMnOpQrStUvWx')
+    ).toBe(
+      'https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send'
+    );
+    expect(
+      resolveServerChanEndpoint('  scx-12345-AbCdEfGhIjKlMnOpQrStUvWx\n')
+    ).toBe(
+      'https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send'
+    );
+    expect(
+      resolveServerChanEndpoint(
+        'scx-12345-AbCdEfGhIjKlMnOpQrStUvWx',
+        'https://{uid}.custom.example/{sendKey}.send'
+      )
+    ).toBe(
+      'https://12345.custom.example/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send'
+    );
+  });
+
   it('derives the ServerChan 3 endpoint from an sctp SendKey', () => {
     expect(resolveServerChanEndpoint('sctp123t_private')).toBe(
       'https://123.push.ft07.com/send/sctp123t_private.send'
     );
+    expect(resolveServerChanEndpoint('sctp12345tAbCdEf')).toBe(
+      'https://12345.push.ft07.com/send/sctp12345tAbCdEf.send'
+    );
+  });
+
+  it('derives the Turbo endpoint from an SCT SendKey', () => {
+    expect(resolveServerChanEndpoint('SCT12345TAbCdEf')).toBe(
+      'https://sctapi.ftqq.com/SCT12345TAbCdEf.send'
+    );
+  });
+
+  it.each([
+    'scx-0-abc',
+    'scx-abc-def',
+    'scx-1-',
+    'scx-1',
+    'scx-123456789012345678901-abc',
+  ])(
+    'rejects invalid ServerChan Max SendKey (%s) without fallback or key leak',
+    invalidKey => {
+      const fetcher = jest.fn();
+      let caughtError: unknown;
+      try {
+        resolveServerChanEndpoint(invalidKey);
+      } catch (error) {
+        caughtError = error;
+      }
+
+      expect(caughtError).toBeInstanceOf(Error);
+      const message = (caughtError as Error).message;
+      expect(message).not.toContain(invalidKey);
+      expect(message).not.toContain('sctapi.ftqq.com');
+
+      expect(
+        () =>
+          new ServerChanNoticeChannel({ sendKey: invalidKey }, fetcher as any)
+      ).toThrow(Error);
+      expect(fetcher).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['sctpabc', 'sctp123', 'sctptabc'])(
+    'rejects invalid ServerChan 3 SendKey (%s) without fallback or key leak',
+    invalidKey => {
+      let caughtError: unknown;
+      try {
+        resolveServerChanEndpoint(invalidKey);
+      } catch (error) {
+        caughtError = error;
+      }
+
+      expect(caughtError).toBeInstanceOf(Error);
+      const message = (caughtError as Error).message;
+      expect(message).not.toContain(invalidKey);
+      expect(message).not.toContain('sctapi.ftqq.com');
+    }
+  );
+
+  it('rejects empty or whitespace-only SendKey', () => {
+    expect(() => resolveServerChanEndpoint('')).toThrow(Error);
+    expect(() => resolveServerChanEndpoint('   ')).toThrow(Error);
   });
 });
