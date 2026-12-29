@@ -51,6 +51,10 @@ export interface NoticeConfig {
     fatigueSeconds: number;
   };
   channels: {
+    wxPusher?: {
+      enabled: boolean;
+      token: string;
+    };
     serverChan: {
       enabled: boolean;
       sendKey: string;

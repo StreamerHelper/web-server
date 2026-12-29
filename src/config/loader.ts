@@ -431,6 +431,15 @@ function getEnvOverrides(): Partial<AppConfig> {
       },
     };
   }
+  if (process.env.NOTICE_WXPUSHER_SPT) {
+    noticeOverrides.channels = {
+      ...noticeOverrides.channels,
+      wxPusher: {
+        enabled: true,
+        token: process.env.NOTICE_WXPUSHER_SPT,
+      },
+    };
+  }
   if (Object.keys(noticeOverrides).length > 0) {
     overrides.notice = noticeOverrides as AppConfig['notice'];
   }

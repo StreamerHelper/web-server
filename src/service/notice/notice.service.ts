@@ -21,6 +21,7 @@ import {
   NoticeSendResult,
 } from './notice.types';
 import { ServerChanNoticeChannel } from './server-chan.notice-channel';
+import { WxPusherNoticeChannel } from './wxpusher.notice-channel';
 
 const NOTICE_TRANSPORT_NAME = 'notice';
 const SENSITIVE_KEY =
@@ -145,6 +146,15 @@ export class NoticeService {
   }
 
   private registerConfiguredChannels(): void {
+    const wxPusher = this.config.channels?.wxPusher;
+    if (wxPusher?.enabled) {
+      try {
+        this.registerChannel(new WxPusherNoticeChannel(wxPusher.token));
+      } catch {
+        this.internalLogger?.warn('Invalid WxPusher notice configuration');
+      }
+    }
+
     const serverChan = this.config.channels?.serverChan;
     if (!serverChan?.enabled) {
       return;
@@ -364,6 +374,7 @@ function sanitizeValue(
 
 function redactSensitiveText(value: string): string {
   return sanitizeUrlQueriesInText(value)
+    .replace(/\bSPT_[a-zA-Z0-9_-]+/g, '[REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(
       /\b(password|passwd|secret|token|cookie|authorization|api[-_]?key|send[-_]?key)\b(\s*[:=]\s*)([^,\s;}]+)/gi,
