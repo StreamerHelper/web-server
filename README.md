@@ -110,7 +110,7 @@ npm run dev
   → 通知通道
 ```
 
-当前内置 Server 酱通道。日志通知默认疲劳时间为 300 秒，相同事件在疲劳窗口内只发送一次；发送失败会写入独立内部日志，不会中断业务流程。
+当前内置 Server 酱和 WxPusher 两种通道，可同时启用。日志通知默认疲劳时间为 300 秒，相同事件在疲劳窗口内只发送一次。发送失败会写入独立内部日志，不会中断业务流程。
 
 主要环境变量：
 
@@ -121,6 +121,13 @@ npm run dev
 | `NOTICE_LOGGER_LEVEL` | 最低通知级别 |
 | `NOTICE_LOGGER_FATIGUE_SECONDS` | 默认疲劳时间 |
 | `SERVERCHAN_SENDKEY` | Server 酱 SendKey |
+| `NOTICE_WXPUSHER_SPT` | WxPusher 个人推送令牌，配置后启用此通道 |
+
+### 用 WxPusher 接收个人告警
+
+在 Node.js 18 或更新版本中，将 `NOTICE_ENABLED` 设为 `true`，通过部署环境的密钥管理功能给后端注入 `NOTICE_WXPUSHER_SPT`，然后重启后端。使用自己的个人推送令牌（以 `SPT_` 开头），无需创建应用。请勿把令牌写进仓库、日志或截图。移除该变量并重启即可停用此通道，已有的 Server 酱环境变量可以保留。
+
+默认捕获错误日志。下次有符合条件的事件时，在收件端核对级别、来源类别和 UTC 时间，再按时间回到本机排查。WxPusher 只收到这些提示，不接收日志原文、标题、直播地址或请求上下文。服务端受理不保证设备已经收件。超时后先查收件端，通道不会自动重发。
 
 新增邮件或短信通道时，实现 `NoticeChannel` 并注册到 `NoticeService`，无需修改日志接入层。
 
