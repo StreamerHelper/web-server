@@ -11,6 +11,7 @@ import { nanoid } from 'nanoid';
 import { Repository } from 'typeorm';
 import { Streamer } from '../entity';
 import { Platform, StreamerInfo } from '../interface';
+import { mergeRecordSettings } from '../utils/record-settings';
 import { StorageService } from './storage.service';
 
 const MAX_STREAMER_COVER_BYTES = 5 * 1024 * 1024;
@@ -195,7 +196,12 @@ export class StreamerService {
           {
             name: info.name,
             roomId: info.roomId,
-            recordSettings: info.recordSettings,
+            ...(info.recordSettings !== undefined && {
+              recordSettings: mergeRecordSettings(
+                existing.recordSettings,
+                info.recordSettings
+              ),
+            }),
             uploadSettings: info.uploadSettings,
           }
         );

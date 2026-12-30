@@ -1,8 +1,35 @@
 const VIDEO_SEGMENT_FILENAME_PATTERN =
-  /segment_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.mkv$/;
+  /segment_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_[A-Za-z0-9_-]+)?\.mkv$/;
+const GENERATION_SEGMENT_FILENAME_PATTERN =
+  /^segment_g(\d+)_(\d+)\.mkv$/;
 
 export const VIDEO_SEGMENT_TIME_ZONE = 'UTC';
 export const DEFAULT_APPLICATION_TIME_ZONE = 'Asia/Shanghai';
+
+export function isGenerationSegmentFilename(value?: string): boolean {
+  if (!value) return false;
+  const base = value.split('/').pop() || value;
+  return GENERATION_SEGMENT_FILENAME_PATTERN.test(base);
+}
+
+export function formatUtcCanonicalSegmentFilename(
+  wallClockMs: number,
+  segmentIndex: number
+): string {
+  const safeMs = Number.isFinite(wallClockMs) && wallClockMs > 0
+    ? Math.floor(wallClockMs)
+    : Date.now();
+  const d = new Date(safeMs);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const y = d.getUTCFullYear();
+  const m = pad2(d.getUTCMonth() + 1);
+  const day = pad2(d.getUTCDate());
+  const hh = pad2(d.getUTCHours());
+  const mm = pad2(d.getUTCMinutes());
+  const ss = pad2(d.getUTCSeconds());
+  const seq = String(Math.max(0, Math.floor(segmentIndex))).padStart(6, '0');
+  return `segment_${y}${m}${day}_${hh}${mm}${ss}_${seq}.mkv`;
+}
 
 /**
  * Video segment filenames are a storage contract: their calendar fields are

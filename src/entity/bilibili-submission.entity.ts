@@ -39,8 +39,18 @@ export interface SubmissionPart {
   title?: string;
   /** 组成这个分P的原始分片S3 key */
   s3Keys: string[];
+  /** 来源录制任务 display jobId（同场多段合并时追踪归属） */
+  jobId?: string;
+  /** 跨多个录制段合并成同一分P时的所有来源 jobId */
+  sourceJobIds?: string[];
+  /** 该分P所属的真实直播场次录制段序号 */
+  liveSessionPartIndex?: number;
+  /** 跨录制段分P保持原始顺序，避免按路径字典序打乱 */
+  preserveKeyOrder?: boolean;
   /** 分P状态 */
   status: PartStatus;
+  /** 是否已通过提交/编辑同步到远端稿件 */
+  remoteSynced?: boolean;
   /** 分段投稿间隔，存在时表示该分P来自投稿节奏 */
   rhythmIntervalMinutes?: number;
   /** 是否在合并后把 ASR 字幕压制到视频内 */

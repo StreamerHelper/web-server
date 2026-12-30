@@ -1,3 +1,5 @@
+import { mergeAndVerifyVideoSegments } from '../utils/media-probe';
+import { videoDurationByMetadata } from '../utils/video-segments';
 import {
   ILogger,
   Inject,
@@ -7,6 +9,7 @@ import {
   ScopeEnum,
 } from '@midwayjs/core';
 import * as fs from 'fs/promises';
+import * as os from 'os';
 import * as path from 'path';
 import {
   BilibiliSubmissionEntity,
@@ -16,38 +19,58 @@ import {
 } from '../entity/bilibili-submission.entity';
 import { BilibiliSubmissionRepository } from '../repository/bilibili-submission.repository';
 import {
+  hasUploadReceipt,
+  requireUnsubmittedVod,
+  SubmissionPlan,
+  SubmissionRequestError,
+} from '../utils/submission-dispatch';
+import { BilibiliCredentialRepository } from '../repository/bilibili-credential.repository';
+import {
   BilibiliUploadOptions,
   BilibiliUploadedPart,
   BilibiliUploadService,
   VideoPart,
 } from './bilibili-upload.service';
+import { FFmpegService } from './ffmpeg.service';
 import { StorageService } from './storage.service';
+import {
+  downloadVideoSegment,
+  EmptyVideoSegmentError,
+} from '../utils/video-file';
 import { JobService } from './job.service';
+import type { Job } from '../entity/job.entity';
+import {
+  LEGACY_SEGMENT_DURATION_MS,
+  orderJobSegmentKeys,
+  planSubmissionChunks,
+} from '../utils/submission-segments';
+import {
+  JobLiveSessionSummary,
+  LiveSessionContext,
+  LiveSessionService,
+} from './live-session.service';
+import { CoverGeneratorService } from './cover-generator.service';
 import { SubmissionTemplateService } from './submission-template.service';
 import { StreamerService } from './streamer.service';
 import { buildPlatformRoomUrl } from '../utils/platform-room-url';
-import { BilibiliCollectionBinding } from '../interface';
+import { BilibiliCollectionBinding, JOB_STATUS } from '../interface';
 import { BilibiliSeasonService } from './bilibili-season.service';
 import { BilibiliPartitionService } from './bilibili-partition.service';
 import { TranscriptMessage, TranscriptSegmentInfo } from '../interface/data';
-import { formatTranscriptMessages } from '../utils/transcript-format';
+import {
+  formatTranscriptMessages,
+  sanitizeSubtitleText,
+  SUBTITLE_BURN_IN_FORCE_STYLE,
+} from '../utils/transcript-format';
 import {
   formatDateTimeInTimeZone,
   parseVideoSegmentDate,
 } from '../utils/video-segment-time';
 
-/**
- * 每个分P的目标时长（1小时 = 3600秒）
- */
 const PART_DURATION_SECONDS = 3600;
-
-/**
- * 每个分片的时长（10秒）
- */
-const SEGMENT_DURATION_SECONDS = 10;
 const BILIBILI_COPYRIGHT_REPRINT = 2;
 const REGENERATE_RESTORE_TIMEOUT_MS = 12000;
-const DEFAULT_MAX_MERGED_PART_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_MERGED_PART_FILE_SIZE_BYTES = 8 * 1024 * 1024 * 1024;
 
 interface MergedPartFile {
   filePath: string;
@@ -55,11 +78,14 @@ interface MergedPartFile {
   fileSize: number;
 }
 
-/**
- * 创建投稿的输入参数
- */
 export interface CreateSubmissionInput {
   jobId: string;
+  liveSessionId?: string;
+  /**
+   * 默认启用（true）：以真实直播场次为维度聚合多段断续录播为多 P，
+   * 若同场次已有稿件则自动将新录播作为新分 P 追加到同一稿件下。
+   */
+  mergeIntoSession?: boolean;
   parts?: SubmissionPart[];
   title?: string;
   description?: string;
@@ -74,8 +100,7 @@ export interface CreateSubmissionInput {
 }
 
 /**
- * B站投稿服务
- * 负责管理投稿流程：合并分片、上传、提交
+ * B站投稿服务（单账号开源版 + 同场 LiveSession 多 P 合并与失败安全重试）
  */
 @Provide()
 @Scope(ScopeEnum.Singleton)
@@ -107,46 +132,229 @@ export class BilibiliSubmissionService {
   @Inject()
   private bilibiliPartitionService: BilibiliPartitionService;
 
-  /**
-   * 创建投稿任务
-   * 根据 Job 中的视频分片，规划分P结构
-   */
+  @Inject()
+  private credentialRepository?: BilibiliCredentialRepository;
+
+  @Inject()
+  private liveSessionService?: LiveSessionService;
+
+  @Inject()
+  private coverGeneratorService?: CoverGeneratorService;
+
   async createSubmission(
     input: CreateSubmissionInput
   ): Promise<BilibiliSubmissionEntity> {
-    // 获取 Job 信息 (input.jobId 是 jobId 字符串，不是 UUID)
+    return (await this.planSubmission(input)).submission;
+  }
+
+  /** 保留本次实际新增的分 P 数量，不能靠旧稿的状态判断是否新入队。 */
+  async planSubmission(input: CreateSubmissionInput): Promise<SubmissionPlan> {
     const job = await this.jobService.findByJobId(input.jobId);
     if (!job) {
       throw new Error(`Job not found: ${input.jobId}`);
     }
 
-    if (
-      !job.metadata?.uploadedSegments ||
-      job.metadata.uploadedSegments.length === 0
-    ) {
-      throw new Error('No uploaded segments found for this job');
+    const shouldMergeIntoSession = input.mergeIntoSession !== false;
+
+    let explicitCtx: LiveSessionContext | null = null;
+    if (shouldMergeIntoSession && input.liveSessionId) {
+      explicitCtx =
+        (await this.liveSessionService?.getSessionContextById(
+          input.liveSessionId
+        )) || null;
+      if (
+        !explicitCtx ||
+        !explicitCtx.orderedJobs.some(
+          item => item.job.id === job.id || item.job.jobId === job.jobId
+        )
+      ) {
+        throw new Error(
+          `[SESSION_JOB_MISMATCH] Specified liveSessionId (${input.liveSessionId}) does not contain job ${job.jobId}`
+        );
+      }
     }
 
-    // 获取所有已上传的视频分片
-    const s3Keys = job.metadata.uploadedSegments.filter(key =>
-      key.includes('/video/')
-    );
-
-    if (s3Keys.length === 0) {
-      throw new Error('No video segments found');
-    }
+    const sessionCtx = shouldMergeIntoSession
+      ? explicitCtx ||
+        (await this.liveSessionService?.getSessionContextByJob(job)) ||
+        null
+      : null;
 
     const streamer = await this.streamerService.findByStreamerId(
       job.streamerId
     );
     const streamerName = job.streamerName || streamer?.name;
     const uploadSettings = streamer?.uploadSettings || {};
+    const burnInSubtitles = Boolean(
+      input.burnInSubtitles ?? uploadSettings.burnInSubtitles
+    );
+
+    const siblingJobIds = sessionCtx
+      ? sessionCtx.orderedJobs.map(item => item.job.jobId)
+      : [];
+    const existingSessionSubmission =
+      sessionCtx &&
+      typeof this.submissionRepository.findPrimaryVodSubmissionForSession ===
+        'function'
+        ? await this.submissionRepository.findPrimaryVodSubmissionForSession(
+            sessionCtx.session.id,
+            siblingJobIds
+          )
+        : null;
+
+    if (sessionCtx && existingSessionSubmission) {
+      const candidateParts = input.parts
+        ? this.normalizeSubmissionParts(input.parts).map(part =>
+            this.buildSubmissionPart(
+              part.s3Keys,
+              part.index,
+              PartStatus.PENDING,
+              part.rhythmIntervalMinutes,
+              {
+                ...part,
+                jobId: part.jobId || job.jobId,
+                liveSessionPartIndex:
+                  part.liveSessionPartIndex ?? sessionCtx.targetPartIndex,
+                burnInSubtitles: part.burnInSubtitles ?? burnInSubtitles,
+              }
+            )
+          )
+        : await this.planSessionCandidateParts(
+            sessionCtx,
+            job.jobId,
+            burnInSubtitles,
+            existingSessionSubmission.parts
+          );
+
+      const appended =
+        typeof this.submissionRepository.appendPartsAtomically === 'function'
+          ? await this.submissionRepository.appendPartsAtomically(
+              existingSessionSubmission.id,
+              () => candidateParts
+            )
+          : {
+              submission: existingSessionSubmission,
+              addedParts: [],
+              shouldEnqueue: false,
+            };
+
+      await this.liveSessionService?.linkSubmissionToSession(
+        appended.submission.id,
+        sessionCtx.session.id,
+        'vod'
+      );
+
+      this.logger.info(
+        'Appended session recording parts to existing submission',
+        {
+          jobId: input.jobId,
+          liveSessionId: sessionCtx.session.id,
+          submissionId: appended.submission.id,
+          bvid: appended.submission.bvid || null,
+          addedParts: appended.addedParts.length,
+          totalParts: appended.submission.totalParts,
+        }
+      );
+
+      return {
+        submission: appended.submission,
+        addedPartsCount: appended.addedParts.length,
+        shouldEnqueue: appended.shouldEnqueue,
+      };
+    }
+
+    let plannedParts: SubmissionPart[];
+    let totalSegmentsCount = 0;
+
+    if (input.parts) {
+      plannedParts = this.normalizeSubmissionParts(input.parts).map(part =>
+        this.buildSubmissionPart(
+          part.s3Keys,
+          part.index,
+          part.status,
+          part.rhythmIntervalMinutes,
+          {
+            ...part,
+            jobId: part.jobId || job.jobId,
+            ...(sessionCtx?.targetPartIndex
+              ? {
+                  liveSessionPartIndex:
+                    part.liveSessionPartIndex ?? sessionCtx.targetPartIndex,
+                }
+              : {}),
+            ...(burnInSubtitles ? { burnInSubtitles: true } : {}),
+          }
+        )
+      );
+      totalSegmentsCount = plannedParts.reduce(
+        (sum, p) => sum + (p.s3Keys?.length || 0),
+        0
+      );
+    } else if (sessionCtx && sessionCtx.orderedJobs.length > 0) {
+      plannedParts = await this.planSessionCandidateParts(
+        sessionCtx,
+        job.jobId,
+        burnInSubtitles
+      );
+      totalSegmentsCount = plannedParts.reduce(
+        (sum, p) => sum + (p.s3Keys?.length || 0),
+        0
+      );
+      if (plannedParts.length === 0) {
+        throw new Error(
+          'No uploaded video segments found in this live session'
+        );
+      }
+    } else {
+      if (
+        !job.metadata?.uploadedSegments ||
+        job.metadata.uploadedSegments.length === 0
+      ) {
+        throw new Error('No uploaded segments found for this job');
+      }
+
+      const s3Keys = job.metadata.uploadedSegments.filter(key =>
+        key.includes('/video/')
+      );
+      if (s3Keys.length === 0) {
+        throw new Error('No video segments found');
+      }
+
+      totalSegmentsCount = s3Keys.length;
+      const rawParts = await this.planParts(job, s3Keys);
+      plannedParts = burnInSubtitles
+        ? rawParts.map(part =>
+            this.buildSubmissionPart(
+              part.s3Keys,
+              part.index,
+              part.status,
+              part.rhythmIntervalMinutes,
+              {
+                ...part,
+                burnInSubtitles: true,
+              }
+            )
+          )
+        : rawParts;
+    }
+
+    const anchorJob =
+      sessionCtx?.orderedJobs.find(item =>
+        (item.job.metadata?.uploadedSegments || []).some((k: string) =>
+          k.includes('/video/')
+        )
+      )?.job || job;
+
     const title = this.submissionTemplateService.resolveTitle(
       input.title ?? uploadSettings.title,
       {
         streamerName,
-        roomName: job.roomName,
-        startedAt: job.startTime || job.createdAt,
+        roomName: anchorJob.roomName || job.roomName,
+        startedAt:
+          anchorJob.startTime ||
+          sessionCtx?.session.startedAt ||
+          job.startTime ||
+          job.createdAt,
       }
     );
     const description = input.description ?? uploadSettings.description ?? '';
@@ -158,44 +366,83 @@ export class BilibiliSubmissionService {
     const collection = this.resolveCollectionBinding(
       input.collection ?? uploadSettings.collection
     );
-    const burnInSubtitles = Boolean(
-      input.burnInSubtitles ?? uploadSettings.burnInSubtitles
-    );
-    const cover =
-      input.cover ?? job.coverPath ?? streamer?.coverPath ?? undefined;
+    let cover =
+      input.cover ??
+      anchorJob.coverPath ??
+      job.coverPath ??
+      streamer?.coverPath ??
+      undefined;
+
+    const vodCoverCfg = uploadSettings.coverConfig || null;
+    if (
+      !input.cover &&
+      cover &&
+      vodCoverCfg?.titleOverlayEnabled &&
+      this.coverGeneratorService
+    ) {
+      const tmpCoverPath = path.join(
+        os.tmpdir(),
+        `vod-cover-${anchorJob.id}-${Date.now()}.jpg`
+      );
+      try {
+        const templateCtx = {
+          streamerName,
+          roomName: anchorJob.roomName || job.roomName,
+          startedAt:
+            sessionCtx?.session.startedAt || job.startTime || job.createdAt,
+        };
+        const coverTitle = vodCoverCfg.titleTemplate?.trim()
+          ? this.submissionTemplateService.renderTemplate(
+              vodCoverCfg.titleTemplate,
+              templateCtx
+            )
+          : title;
+        const composed = await this.coverGeneratorService.generateCover({
+          coverConfig: vodCoverCfg,
+          customCoverS3Key: cover,
+          titleText: coverTitle,
+          eyebrowText: vodCoverCfg.eyebrowTemplate?.trim()
+            ? this.submissionTemplateService.renderTemplate(
+                vodCoverCfg.eyebrowTemplate,
+                templateCtx
+              )
+            : undefined,
+          outputLocalPath: tmpCoverPath,
+        });
+        if (composed) {
+          const bytes = await fs.readFile(tmpCoverPath);
+          const composedKey = `submissions/${
+            anchorJob.jobId
+          }/cover_${Date.now()}.jpg`;
+          await this.storageService.upload(composedKey, bytes, 'image/jpeg');
+          cover = composedKey;
+        }
+      } catch (err) {
+        this.logger.warn('Failed to compose VOD cover with title overlay', {
+          jobId: anchorJob.jobId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        await fs.rm(tmpCoverPath, { force: true }).catch(() => {});
+      }
+    }
+
     const source =
       this.normalizeSource(input.source) ||
       buildPlatformRoomUrl(job.platform, job.roomId) ||
       buildPlatformRoomUrl(streamer?.platform, streamer?.roomId);
 
-    // 规划分P结构
-    const plannedParts = input.parts
-      ? this.normalizeSubmissionParts(input.parts)
-      : this.planParts(s3Keys);
-    const parts = burnInSubtitles
-      ? plannedParts.map(part =>
-          this.buildSubmissionPart(
-            part.s3Keys,
-            part.index,
-            part.status,
-            part.rhythmIntervalMinutes,
-            {
-              ...part,
-              burnInSubtitles: true,
-            }
-          )
-        )
-      : plannedParts;
+    const parts = plannedParts;
 
     this.logger.info('Creating submission', {
-      jobId: input.jobId,
-      totalSegments: s3Keys.length,
+      jobId: anchorJob.jobId || input.jobId,
+      liveSessionId: sessionCtx?.session.id ?? null,
+      totalSegments: totalSegmentsCount,
       totalParts: parts.length,
     });
 
-    // 创建投稿记录
     const submission = await this.submissionRepository.create({
-      jobId: input.jobId,
+      jobId: anchorJob.jobId || input.jobId,
       title,
       description,
       tags,
@@ -216,42 +463,256 @@ export class BilibiliSubmissionService {
       completedParts: 0,
     });
 
-    return submission;
+    if (sessionCtx && submission?.id) {
+      await this.liveSessionService?.linkSubmissionToSession(
+        submission.id,
+        sessionCtx.session.id,
+        'vod'
+      );
+    }
+
+    return { submission, addedPartsCount: parts.length, shouldEnqueue: true };
   }
 
-  /**
-   * 规划分P结构
-   * 将分片按照每1小时一个分P进行分组
-   */
-  private planParts(s3Keys: string[]): SubmissionPart[] {
-    // 按 S3 key 排序（文件名包含时间戳）
-    const sortedKeys = [...s3Keys].sort();
-
-    // 计算每个分P包含的分片数（3600秒 / 10秒 = 360个分片）
-    const segmentsPerPart = Math.floor(
-      PART_DURATION_SECONDS / SEGMENT_DURATION_SECONDS
-    );
-
-    const parts: SubmissionPart[] = [];
-    let currentPart: string[] = [];
-
-    for (const key of sortedKeys) {
-      currentPart.push(key);
-
-      if (currentPart.length >= segmentsPerPart) {
-        parts.push(
-          this.buildSubmissionPart([...currentPart], parts.length + 1)
+  /** 仅恢复尚未上传完的原录播。全 P 已上传而无 BV 时，远端可能已收稿，拒绝静默重投。 */
+  async planFailedVodRetry(id: string): Promise<SubmissionPlan> {
+    const sub = await this.submissionRepository.findById(id);
+    if (!sub) {
+      throw new SubmissionRequestError('找不到这条投稿记录', 404);
+    }
+    if (sub.status !== SubmissionStatus.FAILED) {
+      throw new SubmissionRequestError(
+        '只能重试失败的录播稿件，请刷新投稿状态'
+      );
+    }
+    if (sub.bvid) {
+      throw new SubmissionRequestError(
+        '稿件已有 B 站回执，请核对原稿，避免重复投稿'
+      );
+    }
+    requireUnsubmittedVod(sub);
+    if (!sub.parts?.length || sub.parts.length !== sub.totalParts) {
+      throw new SubmissionRequestError('分 P 记录不完整，无法补投');
+    }
+    const parts = sub.parts.map(part => {
+      const uploaded = hasUploadReceipt(part);
+      if (!uploaded && !part.s3Keys?.length) {
+        throw new SubmissionRequestError(
+          `P${part.index} 缺少原始分片，无法补投`
         );
-        currentPart = [];
+      }
+      return {
+        ...part,
+        status: uploaded ? PartStatus.COMPLETED : PartStatus.PENDING,
+        error: undefined,
+      };
+    });
+    const completedParts = parts.filter(
+      p => p.status === PartStatus.COMPLETED
+    ).length;
+
+    if (this.credentialRepository) {
+      const credential = await this.credentialRepository.findValid();
+      if (!credential) {
+        throw new SubmissionRequestError(
+          'B 站账号登录已失效，请先在设置中重新登录 B 站账号'
+        );
       }
     }
 
-    // 处理剩余的分片
-    if (currentPart.length > 0) {
-      parts.push(this.buildSubmissionPart(currentPart, parts.length + 1));
+    if (!(await this.submissionRepository.claimFailedVodRetry(sub, parts))) {
+      throw new SubmissionRequestError(
+        '投稿状态已更新，请刷新查看进度，勿重复提交'
+      );
+    }
+    return {
+      submission: {
+        ...sub,
+        status: SubmissionStatus.PENDING,
+        parts,
+        completedParts,
+        lastError: null,
+      },
+      addedPartsCount: 0,
+      shouldEnqueue: true,
+    };
+  }
+
+  /**
+   * 扫描所属真实直播场次内尚未纳入稿件的新完成录播段，并追加为新分 P
+   */
+  async syncSessionSubmissionParts(
+    submissionId: string
+  ): Promise<SubmissionPlan> {
+    const submission = await this.submissionRepository.findById(submissionId);
+    if (!submission) {
+      throw new Error(`Submission not found: ${submissionId}`);
     }
 
-    return parts;
+    const fallbackMap = new Map([[submission.id, submission.jobId]]);
+    const sessionSummaries =
+      await this.liveSessionService?.getSessionSummariesBySubmissionIds(
+        [submission.id],
+        fallbackMap
+      );
+    const sessionSummary = sessionSummaries?.get(submission.id);
+    const sessionCtx = sessionSummary
+      ? await this.liveSessionService?.getSessionContextById(sessionSummary.id)
+      : await this.liveSessionService?.getSessionContextByJob(submission.jobId);
+
+    if (!sessionCtx) {
+      return { submission, addedPartsCount: 0, shouldEnqueue: false };
+    }
+
+    const burnInSubtitles = Boolean(
+      (submission.parts || []).some(p => p.burnInSubtitles)
+    );
+    const candidateParts = await this.planSessionCandidateParts(
+      sessionCtx,
+      undefined,
+      burnInSubtitles,
+      submission.parts
+    );
+
+    const appended = await this.submissionRepository.appendPartsAtomically(
+      submission.id,
+      () => candidateParts
+    );
+    await this.liveSessionService?.linkSubmissionToSession(
+      submission.id,
+      sessionCtx.session.id,
+      'vod'
+    );
+
+    return {
+      submission: appended.submission,
+      addedPartsCount: appended.addedParts.length,
+      shouldEnqueue: appended.shouldEnqueue,
+    };
+  }
+
+  private extractJobUuidFromS3Key(s3Key?: string): string | null {
+    if (!s3Key) return null;
+    const match = s3Key.match(/^raw\/([^/]+)\/video\//);
+    return match?.[1] || null;
+  }
+
+  private hasMultipleSourceJobPrefixes(s3Keys: string[]): boolean {
+    const prefixes = new Set<string>();
+    for (const key of s3Keys) {
+      const jid = this.extractJobUuidFromS3Key(key);
+      if (jid) {
+        prefixes.add(jid);
+        if (prefixes.size > 1) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private isJobEligibleForAutoSessionInclusion(segJob: Job): boolean {
+    if (
+      segJob.status === JOB_STATUS.CANCELLED ||
+      segJob.metadata?.endReason === 'cancelled'
+    ) {
+      return false;
+    }
+    if (segJob.status === JOB_STATUS.COMPLETED) {
+      return segJob.metadata?.videoSettled !== false;
+    }
+    if (segJob.status === JOB_STATUS.FAILED) {
+      const endReason = String(segJob.metadata?.endReason || '');
+      const eligibleDropReason =
+        endReason === 'heartbeat_timeout' ||
+        endReason === 'ffmpeg_error' ||
+        endReason === 'stream_refresh_failed';
+      return (
+        segJob.metadata?.videoSettled === true &&
+        Boolean(segJob.metadata?.confirmedOfflineAfterDrop) &&
+        eligibleDropReason
+      );
+    }
+    return false;
+  }
+
+  private async planSessionCandidateParts(
+    sessionCtx: LiveSessionContext,
+    explicitTargetJobId?: string,
+    burnInSubtitles = false,
+    existingParts: SubmissionPart[] = []
+  ): Promise<SubmissionPart[]> {
+    const planned = new Set(existingParts.flatMap(part => part.s3Keys || []));
+    const candidateParts: SubmissionPart[] = [];
+    let partIndex = 1;
+
+    for (const {
+      job: segJob,
+      partIndex: segPartIndex,
+    } of sessionCtx.orderedJobs) {
+      if (segJob.metadata?.storageDeleted) {
+        continue;
+      }
+      const isTarget = Boolean(
+        explicitTargetJobId && segJob.jobId === explicitTargetJobId
+      );
+      if (!isTarget && !this.isJobEligibleForAutoSessionInclusion(segJob)) {
+        continue;
+      }
+
+      const rawVideoKeys = (segJob.metadata?.uploadedSegments || []).filter(
+        (key: string) => key.includes('/video/') && !planned.has(key)
+      );
+      if (rawVideoKeys.length === 0) {
+        continue;
+      }
+
+      const chunks = await planSubmissionChunks(
+        segJob,
+        rawVideoKeys,
+        PART_DURATION_SECONDS * 1000,
+        true
+      );
+      for (const chunk of chunks) {
+        candidateParts.push(
+          this.buildSubmissionPart(
+            chunk.keys,
+            partIndex++,
+            PartStatus.PENDING,
+            undefined,
+            {
+              jobId: segJob.jobId,
+              ...(chunk.sourceJobIds && chunk.sourceJobIds.length > 1
+                ? { sourceJobIds: chunk.sourceJobIds, preserveKeyOrder: true }
+                : {}),
+              duration: chunk.duration,
+              liveSessionPartIndex: segPartIndex,
+              ...(burnInSubtitles ? { burnInSubtitles: true } : {}),
+            }
+          )
+        );
+      }
+    }
+
+    return candidateParts;
+  }
+
+  private async planParts(
+    job: Job,
+    s3Keys: string[]
+  ): Promise<SubmissionPart[]> {
+    const chunks = await planSubmissionChunks(
+      job,
+      s3Keys,
+      PART_DURATION_SECONDS * 1000,
+      true
+    );
+    return chunks.map(({ keys, duration, preserveKeyOrder }, index) =>
+      this.buildSubmissionPart(keys, index + 1, PartStatus.PENDING, undefined, {
+        duration,
+        preserveKeyOrder,
+      })
+    );
   }
 
   normalizeSubmissionParts(parts: SubmissionPart[]): SubmissionPart[] {
@@ -273,9 +734,14 @@ export class BilibiliSubmissionService {
     rhythmIntervalMinutes?: number,
     data: Partial<SubmissionPart> = {}
   ): SubmissionPart {
-    const sortedKeys = [...s3Keys].sort();
-    const firstKey = sortedKeys[0];
-    const lastKey = sortedKeys[sortedKeys.length - 1];
+    const shouldPreserveOrder =
+      Boolean(data.preserveKeyOrder) ||
+      this.hasMultipleSourceJobPrefixes(s3Keys);
+    const orderedKeys = shouldPreserveOrder
+      ? [...s3Keys]
+      : orderJobSegmentKeys(s3Keys);
+    const firstKey = orderedKeys[0];
+    const lastKey = orderedKeys[orderedKeys.length - 1];
     const startedAt = parseVideoSegmentDate(firstKey);
     const endedAt = parseVideoSegmentDate(lastKey);
 
@@ -283,15 +749,15 @@ export class BilibiliSubmissionService {
       ...data,
       index,
       title: data.title || this.formatPartTitleFromS3Key(firstKey),
-      s3Keys: sortedKeys,
+      s3Keys: orderedKeys,
+      ...(shouldPreserveOrder ? { preserveKeyOrder: true } : {}),
       status,
       rhythmIntervalMinutes,
       burnInSubtitles: data.burnInSubtitles,
       startedAt: data.startedAt || startedAt?.toISOString(),
       endedAt: data.endedAt || endedAt?.toISOString(),
       duration:
-        data.duration ??
-        Math.round(sortedKeys.length * SEGMENT_DURATION_SECONDS * 1000),
+        data.duration ?? orderedKeys.length * LEGACY_SEGMENT_DURATION_MS,
     };
   }
 
@@ -320,7 +786,10 @@ export class BilibiliSubmissionService {
 
     const incompleteParts = parts.filter(
       part =>
-        part.status !== PartStatus.COMPLETED || !part.filename || !part.cid
+        part.status !== PartStatus.COMPLETED ||
+        !part.filename ||
+        !part.cid ||
+        part.remoteSynced === false
     );
     if (incompleteParts.length > 0) {
       throw new Error(
@@ -331,10 +800,6 @@ export class BilibiliSubmissionService {
     }
   }
 
-  /**
-   * 处理投稿（由 Processor 调用）
-   * 支持断点续传
-   */
   async processSubmission(
     submissionId: string,
     finalAttempt = true
@@ -364,25 +829,34 @@ export class BilibiliSubmissionService {
         part =>
           part.status !== PartStatus.COMPLETED || !part.filename || !part.cid
       );
+      const hasUnsyncedRemoteParts = parts.some(
+        part => part.remoteSynced === false
+      );
 
-      if (hasUnfinishedParts || !submission.avid || !submission.bvid) {
+      if (
+        hasUnfinishedParts ||
+        hasUnsyncedRemoteParts ||
+        !submission.avid ||
+        !submission.bvid
+      ) {
         await this.submissionRepository.updateStatus(
           submissionId,
           SubmissionStatus.UPLOADING
         );
 
-        // 创建临时目录（使用项目根目录的 temp 文件夹）
-        const projectRoot = path.resolve(__dirname, '..', '..');
-        const tempBaseDir = path.join(projectRoot, 'temp', 'submissions');
+        const tempBaseDir = path.join(
+          FFmpegService.getTempRootDir(),
+          'submissions'
+        );
         await fs.mkdir(tempBaseDir, { recursive: true });
         tempDir = await fs.mkdtemp(path.join(tempBaseDir, 'submission-'));
 
+        const durationsByJob = new Map<string, Map<string, number>>();
         let partCursor = 0;
         while (partCursor < parts.length) {
           const part = parts[partCursor];
           const partTitle = this.resolvePartTitle(part);
 
-          // 跳过已完成的分P
           if (
             part.status === PartStatus.COMPLETED &&
             part.filename &&
@@ -414,7 +888,6 @@ export class BilibiliSubmissionService {
             segmentCount: part.s3Keys.length,
           });
 
-          // 更新分P状态为合并中
           await this.submissionRepository.updatePartStatus(
             submissionId,
             part.index,
@@ -425,18 +898,57 @@ export class BilibiliSubmissionService {
             title: partTitle,
           });
 
-          // 1. 下载并合并分片
+          const partJob =
+            part.jobId && part.jobId !== job?.jobId
+              ? (await this.jobService.findByJobId(part.jobId)) || job
+              : job;
+          const referencedJobUuids = new Set<string>();
+          if (partJob?.id) {
+            referencedJobUuids.add(partJob.id);
+          }
+          for (const key of part.s3Keys || []) {
+            const extractedUuid = this.extractJobUuidFromS3Key(key);
+            if (extractedUuid) {
+              referencedJobUuids.add(extractedUuid);
+            }
+          }
+          const combinedDurations = new Map<string, number>();
+          for (const jUuid of referencedJobUuids) {
+            if (!durationsByJob.has(jUuid)) {
+              const sourceJob =
+                jUuid === partJob?.id
+                  ? partJob
+                  : jUuid === job?.id
+                  ? job
+                  : typeof this.jobService?.findById === 'function'
+                  ? await this.jobService.findById(jUuid)
+                  : null;
+              durationsByJob.set(
+                jUuid,
+                videoDurationByMetadata(sourceJob?.metadata)
+              );
+            }
+            const mapForJob = durationsByJob.get(jUuid);
+            if (mapForJob) {
+              for (const [k, v] of mapForJob.entries()) {
+                combinedDurations.set(k, v);
+              }
+            }
+          }
+
           let mergedPart = await this.downloadAndMergeSegments(
             part.s3Keys,
             tempDir,
-            part.index
+            part.index,
+            combinedDurations
           );
           if (part.burnInSubtitles) {
             mergedPart = await this.burnInSubtitlesToMergedPart(
               part,
               mergedPart,
               tempDir,
-              job
+              partJob,
+              combinedDurations
             );
           }
           const mergedFilePath = mergedPart.filePath;
@@ -460,15 +972,11 @@ export class BilibiliSubmissionService {
                 fileSize: mergedPart.fileSize,
                 maxFileSize: this.getMaxMergedPartFileSizeBytes(),
                 replacementParts: splitParts.length,
-                replacementSegmentCounts: splitParts.map(
-                  item => item.s3Keys.length
-                ),
               }
             );
             continue;
           }
 
-          // 更新分P状态为上传中
           await this.submissionRepository.updatePartStatus(
             submissionId,
             part.index,
@@ -483,11 +991,10 @@ export class BilibiliSubmissionService {
             size: mergedPart.fileSize,
           });
 
-          // 2. 上传到B站
           const videoPart: VideoPart = {
             title: partTitle,
             filename: path.basename(mergedFilePath),
-            s3Key: '', // 本地文件，不需要 S3 key
+            s3Key: '',
             duration: mergedPart.duration,
             size: mergedPart.fileSize,
           };
@@ -497,7 +1004,6 @@ export class BilibiliSubmissionService {
             videoPart
           );
 
-          // 更新分P状态为完成
           await this.submissionRepository.updatePartStatus(
             submissionId,
             part.index,
@@ -505,6 +1011,7 @@ export class BilibiliSubmissionService {
             {
               filename: uploadedPart.filename,
               cid: uploadedPart.cid,
+              remoteSynced: false,
               title: partTitle,
               duration: mergedPart.duration,
               size: mergedPart.fileSize,
@@ -513,6 +1020,7 @@ export class BilibiliSubmissionService {
           this.applyLocalPartStatus(part, PartStatus.COMPLETED, {
             filename: uploadedPart.filename,
             cid: uploadedPart.cid,
+            remoteSynced: false,
             title: partTitle,
             duration: mergedPart.duration,
             size: mergedPart.fileSize,
@@ -524,7 +1032,6 @@ export class BilibiliSubmissionService {
             cid: uploadedPart.cid,
           });
 
-          // 清理临时文件
           await fs.unlink(mergedFilePath).catch(() => {});
 
           this.logger.info('Part completed', {
@@ -536,13 +1043,12 @@ export class BilibiliSubmissionService {
           partCursor += 1;
         }
 
-        // 3. 提交稿件
         await this.submissionRepository.updateStatus(
           submissionId,
           SubmissionStatus.SUBMITTING
         );
 
-        const submitOptions = {
+        const submitOptions: BilibiliUploadOptions = {
           title: submission.title,
           description: submission.description,
           tags: submission.tags,
@@ -571,6 +1077,22 @@ export class BilibiliSubmissionService {
           );
         }
 
+        for (const p of parts) {
+          if (p.status === PartStatus.COMPLETED && p.filename && p.cid) {
+            p.remoteSynced = true;
+          }
+        }
+        if (
+          typeof this.submissionRepository.markPartsRemoteSynced === 'function'
+        ) {
+          await this.submissionRepository.markPartsRemoteSynced(submissionId, {
+            cids: uploadedParts
+              .map(up => Number(up.cid || 0))
+              .filter(n => n > 0),
+            indexes: parts.map(p => Number(p.index)),
+          });
+        }
+
         await this.submissionRepository.updateUploadedResult(
           submissionId,
           result.bvid,
@@ -594,9 +1116,23 @@ export class BilibiliSubmissionService {
         uploadedParts[0]?.cid ||
           parts.find(part => Number(part.cid || 0) > 0)?.cid
       );
-      await this.submissionRepository.completeSubmission(submissionId);
+      const refreshed = await this.submissionRepository.findById(submissionId);
+      const hasConcurrentlyAppendedParts = Boolean(
+        refreshed?.parts &&
+          refreshed.parts.length > parts.length &&
+          refreshed.parts.some(
+            p => p.status !== PartStatus.COMPLETED || !p.filename || !p.cid
+          )
+      );
+      if (hasConcurrentlyAppendedParts) {
+        await this.submissionRepository.updateStatus(
+          submissionId,
+          SubmissionStatus.PENDING
+        );
+      } else {
+        await this.submissionRepository.completeSubmission(submissionId);
+      }
 
-      // 清理临时目录
       if (tempDir) {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }
@@ -614,8 +1150,6 @@ export class BilibiliSubmissionService {
         ? SubmissionStatus.FAILED
         : SubmissionStatus.PENDING;
 
-      // 本地失败不等于 B 站没有稿件：稿件可能已经创建/编辑成功，只是后续
-      // 步骤（合并、清理、写库）失败了。落库前先和 B 站对一次账。
       const reconciled = await this.reconcileArchiveAfterFailure(
         submissionId,
         errorMessage,
@@ -623,7 +1157,6 @@ export class BilibiliSubmissionService {
       );
 
       if (!reconciled) {
-        // 直接标记为失败：即使状态写入失败，也必须清理临时目录，避免磁盘泄漏
         try {
           await this.submissionRepository.updateStatus(
             submissionId,
@@ -649,14 +1182,6 @@ export class BilibiliSubmissionService {
     }
   }
 
-  /**
-   * 失败后对账：以 B 站稿件为准修正本地状态。
-   *
-   * - 稿件分P 数 >= 本地计划数：说明投稿其实成功了，标记 completed；
-   * - 稿件存在但分P 不足：保持 failed，但把错误信息换成“线上 N/M 个分P”，
-   *   避免后续恢复任务把它当成“没投过”而重复合并、重复上传；
-   * - 稿件不存在：交回调用方按原错误标记失败。
-   */
   private async reconcileArchiveAfterFailure(
     submissionId: string,
     errorMessage: string,
@@ -731,41 +1256,107 @@ export class BilibiliSubmissionService {
     part: SubmissionPart,
     mergedPart: MergedPartFile,
     tempDir: string,
-    job: any
+    job: any,
+    durationsMap: Map<string, number> = new Map()
   ): Promise<MergedPartFile> {
-    const transcriptIndex = job?.metadata?.transcriptIndex;
-    if (!transcriptIndex?.segments?.length) {
-      throw new Error(
-        `Subtitle burn-in requested for P${part.index}, but no transcript data is available.`
-      );
+    const orderedJobGroups: Array<{ jobUuid: string | null; keys: string[] }> =
+      [];
+    for (const key of part.s3Keys || []) {
+      const jUuid = this.extractJobUuidFromS3Key(key);
+      const last = orderedJobGroups[orderedJobGroups.length - 1];
+      if (!last || last.jobUuid !== jUuid) {
+        orderedJobGroups.push({ jobUuid: jUuid, keys: [key] });
+      } else {
+        last.keys.push(key);
+      }
     }
 
-    const selectedSegments = this.selectTranscriptSegmentsForPart(
-      transcriptIndex.segments,
-      part.s3Keys
-    );
-    if (selectedSegments.length === 0) {
-      throw new Error(
-        `Subtitle burn-in requested for P${part.index}, but no transcript segments match the video part.`
+    let messages: TranscriptMessage[] = [];
+    let subtitleOffsetMs = 0;
+
+    if (orderedJobGroups.length <= 1) {
+      const singleJob =
+        orderedJobGroups[0]?.jobUuid &&
+        orderedJobGroups[0].jobUuid !== job?.id &&
+        typeof this.jobService?.findById === 'function'
+          ? (await this.jobService.findById(orderedJobGroups[0].jobUuid)) || job
+          : job;
+      const transcriptIndex = singleJob?.metadata?.transcriptIndex;
+      if (!transcriptIndex?.segments?.length) {
+        throw new Error(
+          `Subtitle burn-in requested for P${part.index}, but no transcript data is available.`
+        );
+      }
+      const selectedSegments = this.selectTranscriptSegmentsForPart(
+        transcriptIndex.segments,
+        part.s3Keys
       );
+      if (selectedSegments.length === 0) {
+        throw new Error(
+          `Subtitle burn-in requested for P${part.index}, but no transcript segments match the video part.`
+        );
+      }
+      messages = await this.collectTranscriptMessages(selectedSegments);
+      subtitleOffsetMs = Math.min(
+        ...selectedSegments.map(segment => segment.startTime)
+      );
+    } else {
+      let cumulativePartOffsetMs = 0;
+      for (const group of orderedJobGroups) {
+        const groupJob =
+          group.jobUuid && group.jobUuid === job?.id
+            ? job
+            : group.jobUuid && typeof this.jobService?.findById === 'function'
+            ? await this.jobService.findById(group.jobUuid)
+            : null;
+        const groupDurationMs = group.keys.reduce(
+          (sum, k) => sum + (durationsMap.get(k) ?? LEGACY_SEGMENT_DURATION_MS),
+          0
+        );
+        const transcriptIndex = groupJob?.metadata?.transcriptIndex;
+        if (transcriptIndex?.segments?.length) {
+          const selected = this.selectTranscriptSegmentsForPart(
+            transcriptIndex.segments,
+            group.keys
+          );
+          if (selected.length > 0) {
+            const groupBaseMs = Math.min(...selected.map(s => s.startTime));
+            const rawMsgs = await this.collectTranscriptMessages(selected);
+            for (const msg of rawMsgs) {
+              const relStart = Math.max(0, msg.timestamp - groupBaseMs);
+              messages.push({
+                ...msg,
+                timestamp: cumulativePartOffsetMs + relStart,
+              });
+            }
+          }
+        }
+        cumulativePartOffsetMs += groupDurationMs;
+      }
+      messages.sort((a, b) => a.timestamp - b.timestamp);
+      subtitleOffsetMs = 0;
     }
 
-    const messages = await this.collectTranscriptMessages(selectedSegments);
     if (messages.length === 0) {
-      throw new Error(
-        `Subtitle burn-in requested for P${part.index}, but transcript text is empty.`
+      this.logger.info(
+        'No audible speech messages in part; skipping subtitle burn-in',
+        { partIndex: part.index }
       );
+      return mergedPart;
     }
-
-    const subtitleOffsetMs = Math.min(
-      ...selectedSegments.map(segment => segment.startTime)
-    );
     const srtContent = formatTranscriptMessages(
       messages,
       'srt',
       subtitleOffsetMs + mergedPart.duration,
       subtitleOffsetMs
     );
+    if (!srtContent.trim()) {
+      this.logger.info(
+        'Sanitized subtitle cues are empty; skipping subtitle burn-in',
+        { partIndex: part.index }
+      );
+      return mergedPart;
+    }
     const subtitlePath = path.join(tempDir, `part_${part.index}.srt`);
     const outputPath = path.join(tempDir, `part_${part.index}_subtitled.mkv`);
     await fs.writeFile(subtitlePath, srtContent, 'utf-8');
@@ -813,11 +1404,25 @@ export class BilibiliSubmissionService {
     for (const segment of segments) {
       const data = await this.storageService.download(segment.s3Key);
       const lines = data.toString('utf-8').trim().split('\n');
-      messages.push(
-        ...lines
-          .filter(line => line.length > 0)
-          .map(line => JSON.parse(line) as TranscriptMessage)
-      );
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const parsed = JSON.parse(line) as TranscriptMessage;
+        const cleanText = sanitizeSubtitleText(parsed.text);
+        if (!cleanText) continue;
+        const chunkOffset =
+          typeof (parsed.raw as any)?.chunkStartMs === 'number' &&
+          Number.isFinite((parsed.raw as any).chunkStartMs)
+            ? Math.max(0, Math.round((parsed.raw as any).chunkStartMs))
+            : null;
+        messages.push({
+          ...parsed,
+          text: cleanText,
+          timestamp:
+            chunkOffset !== null
+              ? Math.max(0, Math.round(segment.startTime) + chunkOffset)
+              : parsed.timestamp,
+        });
+      }
     }
 
     return messages.sort((left, right) => left.timestamp - right.timestamp);
@@ -829,51 +1434,63 @@ export class BilibiliSubmissionService {
     outputPath: string
   ): Promise<{ duration: number; fileSize: number }> {
     const { spawn } = await import('child_process');
-    const subtitleFilter = `subtitles=${this.escapeSubtitleFilterPath(
+    const subtitleFilter = `subtitles='${this.escapeSubtitleFilterPath(
       subtitlePath
-    )}`;
+    )}':force_style='${SUBTITLE_BURN_IN_FORCE_STYLE}'`;
 
-    return new Promise((resolve, reject) => {
-      const ffmpeg = spawn('ffmpeg', [
-        '-y',
-        '-i',
-        inputPath,
-        '-vf',
-        subtitleFilter,
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '23',
-        '-c:a',
-        'copy',
-        outputPath,
-      ]);
+    return FFmpegService.withProcessSlot(
+      () =>
+        new Promise((resolve, reject) => {
+          const ffmpeg = spawn(
+            'ffmpeg',
+            FFmpegService.applyThreadCapToArgs([
+              '-y',
+              '-i',
+              inputPath,
+              '-vf',
+              subtitleFilter,
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              '23',
+              '-c:a',
+              'copy',
+              outputPath,
+            ])
+          );
 
-      let stderr = '';
-      ffmpeg.stderr?.on('data', data => {
-        stderr += data.toString();
-        this.logger.debug('FFmpeg subtitle burn output', {
-          message: data.toString(),
-        });
-      });
+          let stderr = '';
+          ffmpeg.stderr?.on('data', data => {
+            stderr += data.toString();
+            this.logger.debug('FFmpeg subtitle burn output', {
+              message: data.toString(),
+            });
+          });
 
-      ffmpeg.on('close', async code => {
-        if (code === 0) {
-          const stats = await fs.stat(outputPath);
-          const duration = await this.getVideoDuration(outputPath);
-          resolve({ duration, fileSize: stats.size });
-          return;
-        }
+          ffmpeg.on('close', async code => {
+            if (code === 0) {
+              try {
+                const stats = await fs.stat(outputPath);
+                const duration = await this.getVideoDuration(outputPath);
+                resolve({ duration, fileSize: stats.size });
+              } catch (statErr) {
+                reject(statErr);
+              }
+              return;
+            }
 
-        reject(
-          new Error(`FFmpeg subtitle burn failed with code ${code}: ${stderr}`)
-        );
-      });
+            reject(
+              new Error(
+                `FFmpeg subtitle burn failed with code ${code}: ${stderr}`
+              )
+            );
+          });
 
-      ffmpeg.on('error', reject);
-    });
+          ffmpeg.on('error', reject);
+        })
+    );
   }
 
   private escapeSubtitleFilterPath(filePath: string): string {
@@ -892,7 +1509,12 @@ export class BilibiliSubmissionService {
       return null;
     }
 
-    const s3Keys = [...(part.s3Keys || [])].sort();
+    const shouldPreserveOrder =
+      Boolean(part.preserveKeyOrder) ||
+      this.hasMultipleSourceJobPrefixes(part.s3Keys || []);
+    const s3Keys = shouldPreserveOrder
+      ? [...(part.s3Keys || [])]
+      : orderJobSegmentKeys(part.s3Keys || []);
     if (s3Keys.length <= 1) {
       throw new Error(
         `Merged part P${part.index} is ${mergedPart.fileSize} bytes, exceeding ${maxFileSize} bytes, but it only contains one source segment and cannot be split further.`
@@ -909,14 +1531,24 @@ export class BilibiliSubmissionService {
 
     const splitParts: SubmissionPart[] = [];
     for (let offset = 0; offset < s3Keys.length; offset += segmentsPerSplit) {
+      const sliceKeys = s3Keys.slice(offset, offset + segmentsPerSplit);
+      const proportionalDuration =
+        typeof part.duration === 'number' && part.duration > 0
+          ? Math.round((part.duration * sliceKeys.length) / s3Keys.length)
+          : undefined;
       splitParts.push(
         this.buildSubmissionPart(
-          s3Keys.slice(offset, offset + segmentsPerSplit),
+          sliceKeys,
           splitParts.length + 1,
           PartStatus.PENDING,
           part.rhythmIntervalMinutes,
           {
             burnInSubtitles: part.burnInSubtitles,
+            jobId: part.jobId,
+            sourceJobIds: part.sourceJobIds,
+            preserveKeyOrder: shouldPreserveOrder,
+            duration: proportionalDuration,
+            liveSessionPartIndex: part.liveSessionPartIndex,
           }
         )
       );
@@ -1360,39 +1992,45 @@ export class BilibiliSubmissionService {
     return formatDateTimeInTimeZone(parseVideoSegmentDate(s3Key) || new Date());
   }
 
-  /**
-   * 下载并合并分片
-   */
   private async downloadAndMergeSegments(
     s3Keys: string[],
     tempDir: string,
-    partIndex: number
+    partIndex: number,
+    durations: Map<string, number> = new Map()
   ): Promise<MergedPartFile> {
     const segmentFiles: string[] = [];
+    const durationsMs: (number | undefined)[] = [];
 
-    // 下载所有分片
     for (let i = 0; i < s3Keys.length; i++) {
       const s3Key = s3Keys[i];
       const localPath = path.join(tempDir, `segment_${partIndex}_${i}.mkv`);
 
       this.logger.debug('Downloading segment', { s3Key, localPath });
 
-      const buffer = await this.storageService.download(s3Key);
-      if (buffer.length === 0) {
-        // 单个空分片（约 10 秒）不应该让整段录制作废，跳过后继续合并；
-        // 只有整段都拿不到数据时才视为失败。
+      try {
+        await downloadVideoSegment(this.storageService, s3Key, localPath);
+      } catch (error) {
+        if (!(error instanceof EmptyVideoSegmentError)) throw error;
         this.logger.warn('Skipping empty video segment', { s3Key });
+        const expectedEmptySegMs = durations.get(s3Key);
+        if (
+          (typeof expectedEmptySegMs === 'number' && expectedEmptySegMs > 0) ||
+          s3Keys.length > 1
+        ) {
+          throw new Error(
+            `FFmpeg merge failed: downloaded empty video segment ${s3Key} in part ${partIndex}`
+          );
+        }
         continue;
       }
-      await fs.writeFile(localPath, buffer);
       segmentFiles.push(localPath);
+      durationsMs.push(durations.get(s3Key));
     }
 
     if (segmentFiles.length === 0) {
       throw new Error(`No non-empty video segments for part ${partIndex}`);
     }
 
-    // 合并分片
     const outputPath = path.join(tempDir, `part_${partIndex}.mkv`);
 
     this.logger.info('Merging segments', {
@@ -1401,9 +2039,12 @@ export class BilibiliSubmissionService {
       outputPath,
     });
 
-    const mergeResult = await this.mergeSegments(segmentFiles, outputPath);
+    const mergeResult = await this.mergeSegments(
+      segmentFiles,
+      outputPath,
+      durationsMs
+    );
 
-    // 清理分片文件
     await Promise.all(segmentFiles.map(f => fs.unlink(f).catch(() => {})));
 
     return {
@@ -1413,180 +2054,244 @@ export class BilibiliSubmissionService {
     };
   }
 
-  /**
-   * 合并视频分片（使用 FFmpeg）
-   *
-   * 直播分片在断流、重连后经常出现 DTS 回退，`-xerror` 会在这种情况下中止。
-   * 先严格合并，只有在时间戳 / muxing 类错误时才回退到宽容模式重试一次，
-   * 否则一个 10 秒分片的时间戳抖动会让整段 1 小时的录制永远投不出去。
-   */
   private async mergeSegments(
     segments: string[],
-    outputPath: string
+    outputPath: string,
+    durationsMs: (number | undefined)[] = []
   ): Promise<{ duration: number; fileSize: number }> {
-    const { spawn } = await import('child_process');
-
-    // 创建文件列表
-    const listFile = path.join(path.dirname(outputPath), 'segments.txt');
-    const listContent = segments.map(s => `file '${s}'`).join('\n');
-    await fs.writeFile(listFile, listContent);
-
-    const run = (strict: boolean) =>
-      new Promise<{ duration: number; fileSize: number }>((resolve, reject) => {
-        const args: string[] = [];
-        if (strict) {
-          // FFmpeg can otherwise exit 0 after a broken concat input, leaving a
-          // playable but truncated file that must never be treated as complete.
-          args.push('-xerror');
-        }
-        args.push(
-          '-fflags',
-          strict ? '+genpts' : '+genpts+igndts',
-          '-f',
-          'concat',
-          '-safe',
-          '0',
-          '-i',
-          listFile,
-          '-c',
-          'copy',
-          '-avoid_negative_ts',
-          'make_zero',
-          '-y',
-          outputPath
-        );
-
-        const ffmpeg = spawn('ffmpeg', args);
-
-        let stderr = '';
-        ffmpeg.stderr?.on('data', data => {
-          stderr += data.toString();
-          this.logger.debug('FFmpeg merge output', {
-            message: data.toString(),
-          });
-        });
-
-        ffmpeg.on('close', async code => {
-          if (code === 0) {
-            try {
-              const stats = await fs.stat(outputPath);
-              const duration = await this.getVideoDuration(outputPath);
-              if (!stats.size || !Number.isFinite(duration) || duration <= 0) {
-                throw new Error(
-                  'FFmpeg merge produced an empty or invalid video'
-                );
-              }
-              resolve({ duration, fileSize: stats.size });
-            } catch (error) {
-              reject(error);
-            }
-          } else {
-            const error = new Error(
-              `FFmpeg merge failed with code ${code}: ${stderr}`
-            ) as Error & { stderr?: string };
-            error.stderr = stderr;
-            reject(error);
-          }
-        });
-
-        ffmpeg.on('error', err => {
-          reject(err);
-        });
-      });
-
-    try {
-      try {
-        return await run(true);
-      } catch (strictError) {
-        const stderr =
-          (strictError as Error & { stderr?: string })?.stderr || '';
-        const retryable =
-          /Non-monotonic DTS|out of order|Error muxing a packet/i.test(stderr);
-        if (!retryable) {
-          throw strictError;
-        }
-        this.logger.warn(
-          'Strict merge failed on timestamp errors, retrying in tolerant mode',
-          { outputPath }
-        );
-        await fs.rm(outputPath, { force: true }).catch(() => {});
-        const result = await run(false);
-        this.logger.warn('Tolerant merge succeeded', {
-          outputPath,
-          duration: result.duration,
-        });
-        return result;
-      }
-    } finally {
-      await fs.unlink(listFile).catch(() => {});
-    }
+    const result = await mergeAndVerifyVideoSegments({
+      segments,
+      durationsMs,
+      outputPath,
+      withProcessSlot: fn => FFmpegService.withProcessSlot(fn),
+      applyThreadCap: args => FFmpegService.applyThreadCapToArgs(args),
+      onWarn: (msg, meta) => this.logger.warn(msg, meta),
+    });
+    const probedDuration = await this.getVideoDuration(outputPath);
+    const effectiveDuration =
+      Number.isFinite(probedDuration) && probedDuration > 0
+        ? Math.min(result.duration || probedDuration, probedDuration)
+        : result.duration;
+    return {
+      duration: effectiveDuration,
+      fileSize: result.fileSize,
+    };
   }
 
-  /**
-   * 获取视频时长
-   */
   private async getVideoDuration(filePath: string): Promise<number> {
     const { spawn } = await import('child_process');
 
-    return new Promise((resolve, reject) => {
-      const ffprobe = spawn('ffprobe', [
-        '-i',
-        filePath,
-        '-show_entries',
-        'format=duration',
-        '-v',
-        'quiet',
-        '-of',
-        'csv=p=0',
-      ]);
+    return FFmpegService.withProcessSlot(
+      () =>
+        new Promise((resolve, reject) => {
+          const ffprobe = spawn('ffprobe', [
+            '-i',
+            filePath,
+            '-show_entries',
+            'format=duration',
+            '-v',
+            'quiet',
+            '-of',
+            'csv=p=0',
+          ]);
 
-      let output = '';
-      ffprobe.stdout?.on('data', data => {
-        output += data.toString();
-      });
+          let output = '';
+          ffprobe.stdout?.on('data', data => {
+            output += data.toString();
+          });
 
-      ffprobe.on('close', code => {
-        if (code === 0) {
-          const duration = parseFloat(output.trim()) * 1000; // 转换为毫秒
-          resolve(duration);
-        } else {
-          reject(new Error(`FFprobe failed with code ${code}`));
-        }
-      });
+          ffprobe.on('close', code => {
+            if (code === 0) {
+              const duration = parseFloat(output.trim()) * 1000;
+              resolve(duration);
+            } else {
+              reject(new Error(`FFprobe failed with code ${code}`));
+            }
+          });
 
-      ffprobe.on('error', err => {
-        reject(err);
-      });
-    });
+          ffprobe.on('error', err => {
+            reject(err);
+          });
+        })
+    );
   }
 
-  /**
-   * 获取投稿详情
-   */
-  async getSubmission(
-    submissionId: string
-  ): Promise<BilibiliSubmissionEntity | null> {
-    return this.submissionRepository.findById(submissionId);
+  async getSubmission(submissionId: string): Promise<
+    | (BilibiliSubmissionEntity & {
+        liveSession?: JobLiveSessionSummary | null;
+        pendingSessionJobsCount?: number;
+      })
+    | null
+  > {
+    const submission = await this.submissionRepository.findById(submissionId);
+    if (!submission) {
+      return null;
+    }
+    const [enriched] = await this.attachLiveSessionSummaries([submission]);
+    return enriched;
   }
 
-  /**
-   * 获取 Job 的投稿列表
-   */
   async getSubmissionsByJobId(
     jobId: string
   ): Promise<BilibiliSubmissionEntity[]> {
     return this.submissionRepository.findByJobId(jobId);
   }
 
-  /**
-   * 获取投稿列表（分页）
-   */
   async listSubmissions(options: {
     page?: number;
     pageSize?: number;
     jobId?: string;
+    liveSessionId?: string;
+    streamerId?: string;
     status?: SubmissionStatus;
-  }): Promise<{ items: BilibiliSubmissionEntity[]; total: number }> {
-    return this.submissionRepository.list(options);
+  }): Promise<{
+    items: Array<
+      BilibiliSubmissionEntity & {
+        liveSession?: JobLiveSessionSummary | null;
+        pendingSessionJobsCount?: number;
+        streamerId?: string | null;
+        streamerName?: string | null;
+        platform?: string | null;
+        roomId?: string | null;
+      }
+    >;
+    total: number;
+  }> {
+    const result = await this.submissionRepository.list(options);
+    const items = await this.attachLiveSessionSummaries(result.items);
+    return { items, total: result.total };
+  }
+
+  private async attachLiveSessionSummaries(
+    submissions: BilibiliSubmissionEntity[]
+  ): Promise<
+    Array<
+      BilibiliSubmissionEntity & {
+        liveSession?: JobLiveSessionSummary | null;
+        pendingSessionJobsCount?: number;
+        streamerId?: string | null;
+        streamerName?: string | null;
+        platform?: string | null;
+        roomId?: string | null;
+      }
+    >
+  > {
+    if (submissions.length === 0) {
+      return submissions;
+    }
+
+    const fallbackJobIdBySubId = new Map(submissions.map(s => [s.id, s.jobId]));
+    const summaryMap = this.liveSessionService
+      ? await this.liveSessionService
+          .getSessionSummariesBySubmissionIds(
+            submissions.map(s => s.id),
+            fallbackJobIdBySubId
+          )
+          .catch(() => new Map<string, JobLiveSessionSummary>())
+      : new Map<string, JobLiveSessionSummary>();
+
+    const jobMetaByJobKey = new Map<
+      string,
+      {
+        streamerId: string;
+        streamerName: string;
+        platform: string;
+        roomId: string;
+      }
+    >();
+    const unresolvedJobKeys = Array.from(
+      new Set(
+        submissions
+          .filter(s => !summaryMap.get(s.id)?.streamerId && s.jobId)
+          .map(s => s.jobId)
+      )
+    );
+    if (
+      unresolvedJobKeys.length > 0 &&
+      typeof this.jobService?.jobModel?.createQueryBuilder === 'function'
+    ) {
+      try {
+        const jobs = await this.jobService.jobModel
+          .createQueryBuilder('j')
+          .where('j."job_id" IN (:...keys) OR j."id"::text IN (:...keys)', {
+            keys: unresolvedJobKeys,
+          })
+          .getMany();
+        for (const j of jobs) {
+          const meta = {
+            streamerId: j.streamerId,
+            streamerName: j.streamerName || j.streamerId,
+            platform: j.platform || 'bilibili',
+            roomId: j.roomId || '',
+          };
+          if (j.jobId) jobMetaByJobKey.set(j.jobId, meta);
+          if (j.id) jobMetaByJobKey.set(j.id, meta);
+        }
+      } catch {
+        // Non-fatal in mocked unit tests
+      }
+    }
+
+    const uniqueSessionIds = Array.from(
+      new Set(Array.from(summaryMap.values()).map(s => s.id))
+    );
+    const sessionCtxById = new Map<string, LiveSessionContext>();
+    if (this.liveSessionService) {
+      for (const sId of uniqueSessionIds) {
+        const ctx = await this.liveSessionService.getSessionContextById(sId);
+        if (ctx) {
+          sessionCtxById.set(sId, ctx);
+        }
+      }
+    }
+
+    const terminalStatuses = new Set<string>([
+      JOB_STATUS.COMPLETED,
+      JOB_STATUS.FAILED,
+      JOB_STATUS.CANCELLED,
+    ]);
+
+    return submissions.map(sub => {
+      const liveSession = summaryMap.get(sub.id) ?? null;
+      const fallbackJobMeta = sub.jobId
+        ? jobMetaByJobKey.get(sub.jobId)
+        : undefined;
+      let pendingSessionJobsCount = 0;
+      if (liveSession) {
+        const ctx = sessionCtxById.get(liveSession.id);
+        if (ctx) {
+          const plannedKeys = new Set(
+            (sub.parts || []).flatMap(p => p.s3Keys || [])
+          );
+          for (const { job: segJob } of ctx.orderedJobs) {
+            if (
+              segJob.metadata?.storageDeleted ||
+              !terminalStatuses.has(String(segJob.status))
+            ) {
+              continue;
+            }
+            const unsubmittedVideoKeys = (
+              segJob.metadata?.uploadedSegments || []
+            ).filter(
+              (k: string) => k.includes('/video/') && !plannedKeys.has(k)
+            );
+            if (unsubmittedVideoKeys.length > 0) {
+              pendingSessionJobsCount += 1;
+            }
+          }
+        }
+      }
+      return Object.assign(sub, {
+        liveSession,
+        pendingSessionJobsCount,
+        streamerId:
+          liveSession?.streamerId ?? fallbackJobMeta?.streamerId ?? null,
+        streamerName:
+          liveSession?.streamerName ?? fallbackJobMeta?.streamerName ?? null,
+        platform:
+          liveSession?.platform ?? fallbackJobMeta?.platform ?? 'bilibili',
+        roomId: liveSession?.roomId ?? fallbackJobMeta?.roomId ?? null,
+      });
+    });
   }
 }

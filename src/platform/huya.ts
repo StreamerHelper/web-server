@@ -33,6 +33,7 @@ interface HuyaGameLiveInfo {
   lChannelId: number;
   lSubChannelId: number;
   lPresenterUid: number;
+  startTime?: string | number;
 }
 
 interface HuyaGameStreamInfo {
@@ -87,6 +88,13 @@ export class HuyaAdapter implements PlatformAdapter {
 
     const roomInfo = streamData.data[0].gameLiveInfo;
     const isLive = this.extractRoomState(html) === this.SHOW_STATUS_ONLINE;
+    const rawStart = Number(roomInfo.startTime);
+    const startTime =
+      isLive && Number.isFinite(rawStart) && rawStart > 0
+        ? rawStart > 1e12
+          ? Math.round(rawStart)
+          : Math.round(rawStart * 1000)
+        : undefined;
 
     return {
       isLive,
@@ -94,6 +102,9 @@ export class HuyaAdapter implements PlatformAdapter {
       streamerId: roomInfo.lPresenterUid?.toString() || streamerId,
       title: roomInfo.roomName || roomInfo.introduction || '',
       viewerCount: roomInfo.totalCount || 0,
+      startTime,
+      platformSessionKey:
+        isLive && roomInfo.liveId ? `huya:${roomInfo.liveId}` : undefined,
     };
   }
 
@@ -146,6 +157,10 @@ export class HuyaAdapter implements PlatformAdapter {
           requestedQuality: quality,
           effectiveQuality: candidate.effectiveQuality,
           qualityApplied: true,
+          headers: {
+            Origin: 'https://www.huya.com',
+            Referer: `https://www.huya.com/${streamerId}`,
+          },
         };
       }
     }
@@ -182,22 +197,30 @@ export class HuyaAdapter implements PlatformAdapter {
   }
 
   private async fetchPage(url: string): Promise<string> {
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      },
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        },
+      });
 
-    if (!response.ok) {
-      throw new PlatformError(
-        `HTTP ${response.status}: ${response.statusText}`,
-        'huya',
-        'HTTP_ERROR'
-      );
+      if (!response.ok) {
+        throw new PlatformError(
+          `HTTP ${response.status}: ${response.statusText}`,
+          'huya',
+          'HTTP_ERROR'
+        );
+      }
+
+      return await response.text();
+    } finally {
+      clearTimeout(timer);
     }
-
-    return response.text();
   }
 
   private extractStreamData(html: string): HuyaStreamData | null {
@@ -452,9 +475,13 @@ export class HuyaAdapter implements PlatformAdapter {
   }
 
   private async validateStreamUrl(url: string): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
     try {
       const response = await fetch(url, {
         method: 'HEAD',
+        signal: controller.signal,
         headers: {
           Origin: 'https://www.huya.com',
           Referer: 'https://www.huya.com/',
@@ -474,6 +501,8 @@ export class HuyaAdapter implements PlatformAdapter {
         error: error instanceof Error ? error.message : String(error),
       });
       return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -481,9 +510,13 @@ export class HuyaAdapter implements PlatformAdapter {
     url: string,
     options?: RequestInit
   ): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
     try {
       const response = await fetch(url, {
         ...options,
+        signal: options?.signal ?? controller.signal,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -502,6 +535,8 @@ export class HuyaAdapter implements PlatformAdapter {
         error: error instanceof Error ? error.message : String(error),
       });
       throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

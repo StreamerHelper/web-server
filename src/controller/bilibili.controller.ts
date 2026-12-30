@@ -1,9 +1,9 @@
-import { Framework } from '@midwayjs/bullmq';
 import { Body, Controller, Get, Inject, Post, Query } from '@midwayjs/core';
 import { Context } from '@midwayjs/koa';
 import { SubmissionStatus } from '../entity/bilibili-submission.entity';
 import { BilibiliCredentialRepository } from '../repository/bilibili-credential.repository';
 import { BilibiliAuthService } from '../service/bilibili-auth.service';
+import { BilibiliSubmissionRecoveryService } from '../service/bilibili-submission-recovery.service';
 import {
   BilibiliSubmissionService,
   CreateSubmissionInput,
@@ -22,6 +22,10 @@ import {
 import { SubmissionTemplateService } from '../service/submission-template.service';
 import { StreamerService } from '../service/streamer.service';
 import { buildPlatformRoomUrl } from '../utils/platform-room-url';
+import {
+  SubmissionPlan,
+  SubmissionRequestError,
+} from '../utils/submission-dispatch';
 import { BilibiliCollectionBinding } from '../interface';
 
 @Controller('/api/bilibili')
@@ -57,7 +61,7 @@ export class BilibiliController {
   bilibiliSeasonService: BilibiliSeasonService;
 
   @Inject()
-  bullFramework: Framework;
+  bilibiliSubmissionRecoveryService: BilibiliSubmissionRecoveryService;
 
   @Get('/auth/status')
   async getAuthStatus() {
@@ -121,7 +125,7 @@ export class BilibiliController {
       return {
         authCode: result.authCode,
         url: result.url,
-        expiresIn: 300, // 5分钟有效
+        expiresIn: 300,
       };
     } catch (error) {
       this.ctx.logger.error('Failed to get QR code', {
@@ -135,16 +139,12 @@ export class BilibiliController {
     }
   }
 
-  /**
-   * POST /api/bilibili/auth/poll - 轮询登录状态
-   */
   @Post('/auth/poll')
   async pollLogin(@Body() body: { authCode: string }) {
     try {
       const result = await this.bilibiliAuthService.pollQRCode(body.authCode);
 
       if (result.status === 'success' && result.tokenInfo) {
-        // 从 cookieInfo 中提取 cookie 值
         const cookies: {
           SESSDATA: string;
           bili_jct: string;
@@ -167,7 +167,6 @@ export class BilibiliController {
           }
         }
 
-        // 保存凭证到数据库
         await this.bilibiliCredentialRepository.clear();
         await this.bilibiliCredentialRepository.save({
           accessToken: result.tokenInfo.accessToken,
@@ -206,9 +205,6 @@ export class BilibiliController {
     }
   }
 
-  /**
-   * POST /api/bilibili/auth/logout - 登出
-   */
   @Post('/auth/logout')
   async logout() {
     try {
@@ -223,9 +219,6 @@ export class BilibiliController {
     }
   }
 
-  /**
-   * POST /api/bilibili/upload/video - 上传视频到 B站
-   */
   @Post('/upload/video')
   async uploadVideo(
     @Body()
@@ -277,7 +270,6 @@ export class BilibiliController {
         buildPlatformRoomUrl(job?.platform, job?.roomId) ||
         buildPlatformRoomUrl(streamer?.platform, streamer?.roomId);
 
-      // 构建 VideoPart
       const videoPart: VideoPart = {
         title,
         filename: body.s3Key.split('/').pop() || title,
@@ -330,9 +322,6 @@ export class BilibiliController {
     }
   }
 
-  /**
-   * GET /api/bilibili/seasons - 获取当前 B站账号的合集列表
-   */
   @Get('/seasons')
   async listSeasons(
     @Query()
@@ -368,9 +357,6 @@ export class BilibiliController {
     }
   }
 
-  /**
-   * POST /api/bilibili/seasons - 创建 B站合集
-   */
   @Post('/seasons')
   async createSeason(@Body() body: CreateBilibiliSeasonInput) {
     try {
@@ -412,9 +398,6 @@ export class BilibiliController {
     };
   }
 
-  /**
-   * GET /api/bilibili/upload/partitions - 获取分区列表
-   */
   @Get('/upload/partitions')
   async getPartitions(@Query('refresh') refresh?: string) {
     try {
@@ -435,62 +418,75 @@ export class BilibiliController {
 
   // ==================== 投稿相关 API ====================
 
-  /**
-   * POST /api/bilibili/submission - 创建投稿任务
-   *
-   * 选中某次录制，创建B站投稿任务
-   */
+  /** 只有 BullMQ 确认接收才返回 queued。重复查看原稿、追加零个分 P 都不派发。 */
+  private async dispatchSubmission(plan: SubmissionPlan) {
+    const { submission, addedPartsCount } = plan;
+    const queued = await this.bilibiliSubmissionRecoveryService.enqueueManual(
+      plan
+    );
+    return {
+      id: submission.id,
+      jobId: submission.jobId,
+      title: submission.title,
+      status: submission.status,
+      bvid: submission.bvid ?? null,
+      totalParts: submission.totalParts,
+      completedParts: submission.completedParts,
+      createdAt: submission.createdAt,
+      addedPartsCount,
+      queued,
+    };
+  }
+
+  @Post('/submission/:id/retry')
+  async retrySubmission() {
+    const id = this.ctx.params.id;
+    try {
+      const plan = await this.bilibiliSubmissionService.planFailedVodRetry(id);
+      const receipt = await this.dispatchSubmission(plan);
+      this.ctx.logger.info('Queued failed VOD submission for retry', {
+        submissionId: id,
+        completedParts: receipt.completedParts,
+        totalParts: receipt.totalParts,
+      });
+      return receipt;
+    } catch (error) {
+      if (error instanceof SubmissionRequestError) {
+        this.ctx.status = error.status;
+        return { error: error.message };
+      }
+      this.ctx.logger.error('Failed to retry bilibili submission', {
+        submissionId: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      this.ctx.status = 500;
+      return { error: '补投失败，请刷新后查看投稿状态' };
+    }
+  }
+
   @Post('/submission')
   async createSubmission(@Body() body: CreateSubmissionInput) {
     try {
-      // 检查是否已登录
       const credential = await this.bilibiliCredentialRepository.findValid();
       if (!credential) {
         this.ctx.status = 401;
         return { error: 'Bilibili not authenticated. Please login first.' };
       }
 
-      // 创建投稿记录
-      const submission = await this.bilibiliSubmissionService.createSubmission(
-        body
-      );
-
-      // 派发任务到队列
-      const queue = this.bullFramework.getQueue('bilibili-submission');
-      if (queue) {
-        await queue.addJobToQueue(
-          {
-            submissionId: submission.id,
-          },
-          {
-            attempts: 3,
-            backoff: { type: 'exponential', delay: 60_000 },
-          }
-        );
-      }
-
-      return {
-        id: submission.id,
-        jobId: submission.jobId,
-        title: submission.title,
-        status: submission.status,
-        totalParts: submission.totalParts,
-        createdAt: submission.createdAt,
-      };
+      const plan = await this.bilibiliSubmissionService.planSubmission(body);
+      return await this.dispatchSubmission(plan);
     } catch (error) {
       this.ctx.logger.error('Failed to create submission', {
         error: error instanceof Error ? error.message : String(error),
       });
-      this.ctx.status = 500;
+      this.ctx.status =
+        error instanceof SubmissionRequestError ? error.status : 500;
       return {
         error: error instanceof Error ? error.message : 'Internal server error',
       };
     }
   }
 
-  /**
-   * GET /api/bilibili/submission/:id - 获取投稿详情
-   */
   @Get('/submission/:id')
   async getSubmission() {
     try {
@@ -512,9 +508,6 @@ export class BilibiliController {
     }
   }
 
-  /**
-   * POST /api/bilibili/submission/:id/regenerate - 使用已上传到 B 站的分 P 文件重新生成稿件
-   */
   @Post('/submission/:id/regenerate')
   async regenerateSubmission() {
     try {
@@ -537,9 +530,42 @@ export class BilibiliController {
     }
   }
 
-  /**
-   * GET /api/bilibili/submission - 获取投稿列表
-   */
+  @Post('/submission/:id/append-session')
+  async appendSessionParts() {
+    try {
+      const credential = await this.bilibiliCredentialRepository.findValid();
+      if (!credential) {
+        this.ctx.status = 401;
+        return { error: 'Bilibili not authenticated. Please login first.' };
+      }
+
+      const id = this.ctx.params.id;
+      const plan =
+        await this.bilibiliSubmissionService.syncSessionSubmissionParts(id);
+      const { submission, addedPartsCount } = plan;
+      const { queued } = await this.dispatchSubmission(plan);
+
+      const enriched =
+        (await this.bilibiliSubmissionService.getSubmission(submission.id)) ??
+        submission;
+
+      return {
+        submission: enriched,
+        addedPartsCount,
+        queued,
+      };
+    } catch (error) {
+      this.ctx.logger.error('Failed to append live session submission parts', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      this.ctx.status =
+        error instanceof SubmissionRequestError ? error.status : 500;
+      return {
+        error: error instanceof Error ? error.message : 'Internal server error',
+      };
+    }
+  }
+
   @Get('/submission')
   async listSubmissions(
     @Query()
@@ -547,6 +573,8 @@ export class BilibiliController {
       page?: number;
       pageSize?: number;
       jobId?: string;
+      liveSessionId?: string;
+      streamerId?: string;
       status?: SubmissionStatus;
     }
   ) {
@@ -555,6 +583,8 @@ export class BilibiliController {
         page: query.page ? parseInt(String(query.page)) : 1,
         pageSize: query.pageSize ? parseInt(String(query.pageSize)) : 20,
         jobId: query.jobId,
+        liveSessionId: query.liveSessionId,
+        streamerId: query.streamerId,
         status: query.status,
       });
 
@@ -568,9 +598,6 @@ export class BilibiliController {
     }
   }
 
-  /**
-   * GET /api/bilibili/submission/job/:jobId - 获取某次录制的投稿列表
-   */
   @Get('/submission/job/:jobId')
   async getSubmissionsByJobId() {
     try {

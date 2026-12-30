@@ -25,9 +25,10 @@ describe('FFmpeg input option selection', () => {
     expect(headers).toContain('Referer: https://live.bilibili.com/25248835');
     expect(headers).toContain('Origin: https://live.bilibili.com');
     expect(headers.endsWith('\r\n')).toBe(true);
-    expect(options).toContain('-reconnect_at_eof');
+    expect(options).not.toContain('-reconnect_at_eof');
     expect(options).toContain('-reconnect_streamed');
     expect(options).toContain('-multiple_requests');
+    expect(options).toContain('6000000');
   });
 
   it('does not apply FLV reconnect strategy to HLS playlists', () => {
@@ -43,7 +44,7 @@ describe('FFmpeg input option selection', () => {
       headers
     );
 
-    expect(options).toEqual(['-headers', headers, '-rw_timeout', '15000000']);
+    expect(options).toEqual(['-headers', headers, '-rw_timeout', '8000000']);
     expect(options).not.toContain('-reconnect_at_eof');
     expect(options).not.toContain('-reconnect_streamed');
     expect(options).not.toContain('-multiple_requests');

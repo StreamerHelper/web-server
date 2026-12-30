@@ -3,27 +3,57 @@ import { ILogger } from '@midwayjs/core';
 import { Application } from '@midwayjs/koa';
 import chokidar, { FSWatcher } from 'chokidar';
 import { EventEmitter } from 'events';
+import { createReadStream } from 'fs';
 import * as fs from 'fs/promises';
 import { throttle } from 'lodash';
 import * as path from 'path';
 import {
   JOB_STATUS,
+  JobStatus,
   Platform,
+  PlatformError,
   RecordingQuality,
   ResolvedStream,
   SegmentInfo,
   StreamStatus,
 } from '../interface';
 import {
+  hasMatroskaEbmlHeader,
+  inspectVideoPacketGaps,
+  probeMediaFile,
+  salvageCorruptMatroskaSegment,
+} from '../utils/media-probe';
+import { resolveVideoSegmentSeconds } from '../utils/record-settings';
+import {
   sanitizeStreamUrl,
   sanitizeUrlQueriesInText,
 } from '../utils/sensitive-url';
-import { parseVideoSegmentTimestamp } from '../utils/video-segment-time';
+import {
+  formatUtcCanonicalSegmentFilename,
+  isGenerationSegmentFilename,
+  parseVideoSegmentTimestamp,
+} from '../utils/video-segment-time';
 import { DanmakuManager } from './danmaku.service';
 import { FFmpegExitEvent, FFmpegService } from './ffmpeg.service';
 import { HighlightService } from './highlight.service';
 import { JobService } from './job.service';
 import { TranscriptSchedulerService } from './transcript-scheduler.service';
+
+/**
+ * 录制续接状态（进程重启后原地续接同一 Job）
+ */
+export interface RecordingResumeState {
+  initialSegmentCount: number;
+  initialMediaEndUs: number;
+  initialVideoSegments: string[];
+  initialDanmakuSegments: string[];
+  initialListGeneration: number;
+  originalStartTimeMs?: number;
+  knownLocalSegments?: string[];
+  archivedSegmentMap?: Record<string, string>;
+  segmentDurationsMs?: Record<string, number>;
+  hasUnresolvedLocalSegments?: boolean;
+}
 
 /**
  * 录制选项（由调用方提供）
@@ -36,16 +66,19 @@ export interface RecordingInputOptions {
   streamUrl: string;
   /** Ephemeral platform headers; never persist them in job metadata. */
   streamHeaders?: Record<string, string>;
-  danmakuUrl: string;
+  danmakuUrl?: string;
+  resolveDanmakuUrl?: () => Promise<string>;
   roomId: string;
   outputDir: string;
   segmentTime?: number;
+  detectHighlights?: boolean;
   requestedQuality?: RecordingQuality;
   effectiveQuality?: RecordingQuality;
   qualityApplied?: boolean;
   qualityNote?: string;
   refreshStream?: () => Promise<ResolvedStream>;
   checkLiveStatus?: () => Promise<StreamStatus>;
+  resumeState?: RecordingResumeState;
 }
 
 /**
@@ -61,7 +94,6 @@ export interface RecordingConfig {
  * 完整的录制选项（由 RecorderManager 补充服务依赖）
  */
 export interface RecordingOptions extends RecordingInputOptions {
-  // 服务依赖（由 RecorderManager 注入）
   services: {
     jobService: JobService;
     danmakuManager: DanmakuManager;
@@ -69,12 +101,8 @@ export interface RecordingOptions extends RecordingInputOptions {
     app: Application;
     transcriptScheduler?: TranscriptSchedulerService;
   };
-
-  // 日志
   logger: ILogger;
   ffmpegFailureLogger?: ILogger;
-
-  // 录制器配置（可选，默认使用内置值）
   recordingConfig?: Partial<RecordingConfig>;
 }
 
@@ -100,21 +128,11 @@ type FFmpegRecoveryReason =
   | 'heartbeat_timeout'
   | 'stream_refresh_failed';
 
-/**
- * Recording 结束事件
- */
 export interface RecordingEndEvent {
   reason: RecordingEndReason;
   error?: string;
   videoSegments: number;
   danmakuSegments: number;
-}
-
-interface SegmentRecord {
-  filename: string;
-  startTime: number;
-  endTime: number;
-  duration: number;
 }
 
 interface UploadSettlementSummary {
@@ -124,30 +142,16 @@ interface UploadSettlementSummary {
   expectedDanmakuSegments: number;
   uploadedDanmakuSegments: number;
   failedDanmakuSegments: number;
+  videoSettled?: boolean;
+  danmakuSettled?: boolean;
   settled: boolean;
   timedOut: boolean;
 }
 
 /**
  * Recording 类 - 管理单个录制任务的完整生命周期
- *
- * 职责：
- * - 协调 FFmpeg 录制（通过 FFmpegService）
- * - 管理弹幕收集
- * - 管理 Highlight 检测
- * - 处理心跳更新
- * - 监听视频分片并触发上传
- *
- * 设计说明：
- * - Recording 是一个领域模型类，不是 MidwayJS 服务
- * - 每个实例有独立的配置（id, platform, streamerId 等）
- * - 使用构造函数注入依赖（Constructor Injection）而非 @Inject()
- * - 由 RecorderManager（单例服务）负责创建和管理实例生命周期
- *
- * 这种设计符合 IoC 原则：依赖关系通过构造函数传入，而非内部创建。
  */
 export class Recording extends EventEmitter {
-  // 事件类型定义
   static readonly EVENT_END = 'end' as const;
   private static readonly FFMPEG_RESTART_DELAYS_MS = [
     2000, 5000, 10000, 30000, 60000, 120000, 180000, 300000, 300000, 300000,
@@ -155,17 +159,13 @@ export class Recording extends EventEmitter {
   ];
   private static readonly MAX_FFMPEG_RESTART_ATTEMPTS =
     Recording.FFMPEG_RESTART_DELAYS_MS.length;
+  private static readonly MAX_COOLDOWN_WAIT_ATTEMPTS = 12;
+  private static readonly MAX_TOTAL_RECOVERY_WINDOW_MS = 20 * 60 * 1000;
 
-  /**
-   * 类型化的事件发射
-   */
   emitEnd(event: RecordingEndEvent): boolean {
     return this.emit(Recording.EVENT_END, event);
   }
 
-  /**
-   * 类型化的事件监听
-   */
   onEnd(listener: (event: RecordingEndEvent) => void): this {
     return this.on(Recording.EVENT_END, listener);
   }
@@ -181,10 +181,12 @@ export class Recording extends EventEmitter {
   readonly streamerId: string;
   streamUrl: string;
   private streamHeaders?: Record<string, string>;
-  readonly danmakuUrl: string;
+  danmakuUrl: string;
+  private readonly resolveDanmakuUrl?: () => Promise<string>;
   readonly roomId: string;
   readonly outputDir: string;
   readonly segmentTime: number;
+  private readonly detectHighlights: boolean;
   readonly requestedQuality?: RecordingQuality;
   effectiveQuality?: RecordingQuality;
   qualityApplied?: boolean;
@@ -201,13 +203,9 @@ export class Recording extends EventEmitter {
   private app: Application;
   private transcriptScheduler?: TranscriptSchedulerService;
 
-  // 日志
   private logger: ILogger;
   private ffmpegFailureLogger?: ILogger;
 
-  /**
-   * 目录配置（从 RecordingOptions 解构）
-   */
   private pathsConfig: {
     segmentTime: number;
     videoDir: string;
@@ -218,6 +216,8 @@ export class Recording extends EventEmitter {
   // ========== 状态 ==========
   private status: RecordingStatus = 'starting';
   private isStopping = false;
+  private isSuspendingForShutdown = false;
+  private readonly isResumedJob: boolean;
 
   // ========== FFmpeg 服务 ==========
   private ffmpeg: FFmpegService;
@@ -231,33 +231,60 @@ export class Recording extends EventEmitter {
   // ========== 分片监听相关 ==========
   private listFileWatcher: FSWatcher | null = null;
   private knownSegments = new Set<string>();
+  private archivedSegmentMap = new Map<string, string>();
+  private segmentDurationsMs: Record<string, number> = {};
+  private hasUnresolvedResumeSegments = false;
+  private listReadChain: Promise<void> = Promise.resolve();
+  private listOffset = 0;
+  private listGeneration = 0;
+  private activeRunGeneration = 0;
+  private segmentArchiveError: string | null = null;
+  private corruptedSegments: Array<{
+    filename: string;
+    durationMs: number;
+    reason: string;
+    at: string;
+  }> = [];
 
   // ========== 弹幕相关 ==========
   private danmakuService: Awaited<ReturnType<DanmakuManager['start']>> | null =
     null;
+  private danmakuSidecarGeneration = 0;
+  private danmakuResolveTimer: NodeJS.Timeout | null = null;
+  private hadRestartSinceLastSegment = false;
+  // CSV 使用微秒精度。每次只对累计边界取整，FFmpeg 重启不重置媒体轴。
+  private mediaEndUs = 0;
+  private metadataWriteChain: Promise<void> = Promise.resolve();
 
   // ========== 事件监听器 ==========
   private ffmpegExitHandler: ((event: FFmpegExitEvent) => void) | null = null;
+  private ffmpegStreamExpiredHandler: ((reason: string) => void) | null = null;
   private highlightEndedHandler: ((event: any) => void) | null = null;
   private danmakuSegmentHandler: ((segment: any) => void) | null = null;
   private danmakuMessageHandler: ((message: any) => void) | null = null;
   private danmakuErrorHandler: ((error: Error) => void) | null = null;
 
   // ========== 心跳相关 ==========
-  private heartbeatTimer: NodeJS.Timeout | null = null; // 心跳超时定时器
+  private heartbeatTimer: NodeJS.Timeout | null = null;
   private maxDurationTimer: NodeJS.Timeout | null = null;
   private ffmpegRestartTimer: NodeJS.Timeout | null = null;
-  private lastFFmpegOutputTime = 0; // FFmpeg 最后输出时间
+  private lastFFmpegOutputTime = 0;
   private lastFFmpegFrame = 0;
   private lastFFmpegMediaTime = 0;
+  private nextStatusCheckAt = 0;
+  private statusCheckInFlight = false;
   private ffmpegRestartAttempts = 0;
+  private cooldownWaitAttempts = 0;
+  private recoveryWindowStartedAt = 0;
+  private currentGenValidSegments = 0;
+  private currentGenValidDurationMs = 0;
   private streamRecoveryInFlight: Promise<void> | null = null;
   private streamRecoveryStateUpdate: Promise<void> = Promise.resolve();
   private streamRecoveryGeneration = 0;
   private isStreamRecoveryPendingOutput = false;
   private failureReason: string | null = null;
   private recordingFailed = false;
-  private throttledUpdateHeartbeat: (() => void) & { cancel(): void }; // 节流的心跳更新函数
+  private throttledUpdateHeartbeat: (() => void) & { cancel(): void };
 
   // ========== 录制器配置 ==========
   private readonly recordingConfig: RecordingConfig;
@@ -271,17 +298,18 @@ export class Recording extends EventEmitter {
   constructor(options: RecordingOptions) {
     super();
 
-    // 解构录制信息
     this.id = options.id;
     this.jobId = options.jobId;
     this.platform = options.platform;
     this.streamerId = options.streamerId;
     this.streamUrl = options.streamUrl;
     this.streamHeaders = options.streamHeaders;
-    this.danmakuUrl = options.danmakuUrl;
+    this.danmakuUrl = options.danmakuUrl || '';
+    this.resolveDanmakuUrl = options.resolveDanmakuUrl;
     this.roomId = options.roomId;
     this.outputDir = options.outputDir;
-    this.segmentTime = options.segmentTime ?? 10;
+    this.segmentTime = resolveVideoSegmentSeconds(options.segmentTime);
+    this.detectHighlights = options.detectHighlights === true;
     this.requestedQuality = options.requestedQuality;
     this.effectiveQuality = options.effectiveQuality;
     this.qualityApplied = options.qualityApplied;
@@ -290,16 +318,43 @@ export class Recording extends EventEmitter {
     this.checkLiveStatus = options.checkLiveStatus;
     this.videoDir = path.join(this.outputDir, 'video');
     this.danmakuDir = path.join(this.outputDir, 'danmaku');
-    this.startTime = Date.now();
+    this.isResumedJob = Boolean(options.resumeState);
+    this.startTime = options.resumeState?.originalStartTimeMs || Date.now();
+    if (options.resumeState) {
+      this.segmentCount = Math.max(0, options.resumeState.initialSegmentCount);
+      this.mediaEndUs = Math.max(0, options.resumeState.initialMediaEndUs);
+      this.videoSegments = [...options.resumeState.initialVideoSegments];
+      this.danmakuSegments = [...options.resumeState.initialDanmakuSegments];
+      this.listGeneration = Math.max(
+        0,
+        options.resumeState.initialListGeneration
+      );
+      this.hadRestartSinceLastSegment = this.segmentCount > 0;
+      this.hasUnresolvedResumeSegments = Boolean(
+        options.resumeState.hasUnresolvedLocalSegments
+      );
+      for (const known of options.resumeState.knownLocalSegments || []) {
+        this.knownSegments.add(known);
+      }
+      for (const [localName, s3Key] of Object.entries(
+        options.resumeState.archivedSegmentMap || {}
+      )) {
+        if (localName && typeof s3Key === 'string') {
+          this.archivedSegmentMap.set(localName, s3Key);
+          this.knownSegments.add(localName);
+        }
+      }
+      if (options.resumeState.segmentDurationsMs) {
+        this.segmentDurationsMs = { ...options.resumeState.segmentDurationsMs };
+      }
+    }
 
-    // 解构服务依赖
     this.jobService = options.services.jobService;
     this.danmakuManager = options.services.danmakuManager;
     this.bullFramework = options.services.bullFramework;
     this.app = options.services.app;
     this.transcriptScheduler = options.services.transcriptScheduler;
 
-    // 缓存路径配置
     this.pathsConfig = {
       segmentTime: this.segmentTime,
       videoDir: this.videoDir,
@@ -307,19 +362,16 @@ export class Recording extends EventEmitter {
       listFilePath: path.join(this.videoDir, 'list.csv'),
     };
 
-    // 录制器配置（使用传入的配置或默认值）
     const defaultConfig: RecordingConfig = {
-      heartbeatInterval: 3000, // 3秒
-      heartbeatTimeout: 10000, // 10秒
-      maxRecordingTime: 24 * 60 * 60 * 1000, // 24小时
+      heartbeatInterval: 3000,
+      heartbeatTimeout: 10000,
+      maxRecordingTime: 24 * 60 * 60 * 1000,
     };
     this.recordingConfig = { ...defaultConfig, ...options.recordingConfig };
 
-    // 保存 logger 引用
     this.logger = options.logger;
     this.ffmpegFailureLogger = options.ffmpegFailureLogger;
 
-    // 创建 FFmpeg 服务实例
     this.ffmpeg = new FFmpegService();
 
     this.startedPromise = new Promise((resolve, reject) => {
@@ -339,7 +391,6 @@ export class Recording extends EventEmitter {
       };
     });
 
-    // 初始化节流函数（3 秒内最多执行一次）
     this.throttledUpdateHeartbeat = throttle(
       () => this.updateHeartbeatMetadata(),
       3000,
@@ -361,65 +412,65 @@ export class Recording extends EventEmitter {
     });
 
     try {
-      // 1. 创建输出目录
       await fs.mkdir(this.videoDir, { recursive: true });
       await fs.mkdir(this.danmakuDir, { recursive: true });
 
-      // 2. 更新 Job 状态
+      // 原 Job 续接时严禁清空历史分片数组与开始时间
       await this.jobService.updateStatus(this.id, JOB_STATUS.RECORDING);
-      await this.jobService.updateMetadata(this.id, {
+      const baseMetadata: Record<string, any> = {
         stream_url: sanitizeStreamUrl(this.streamUrl),
-        danmaku_url: this.danmakuUrl,
+        danmaku_url: this.danmakuUrl ? sanitizeStreamUrl(this.danmakuUrl) : '',
         requestedQuality: this.requestedQuality,
         effectiveQuality: this.effectiveQuality,
         qualityApplied: this.qualityApplied,
         qualityNote: this.qualityNote,
         ffmpegRequestedQuality: this.effectiveQuality ?? this.requestedQuality,
-        totalSegments: 0,
-        uploadedSegments: [],
-        failedVideoSegments: [],
-        uploadedDanmakuSegments: [],
-        failedDanmakuSegments: [],
-      });
+      };
+      if (this.isResumedJob) {
+        baseMetadata.interruptedByStartupAt = null;
+        baseMetadata.restartCheckpoint = null;
+        baseMetadata.resumedCount =
+          ((await this.jobService.findById(this.id))?.metadata?.resumedCount ||
+            0) + 1;
+      } else {
+        baseMetadata.totalSegments = 0;
+        baseMetadata.uploadedSegments = [];
+        baseMetadata.failedVideoSegments = [];
+        baseMetadata.uploadedDanmakuSegments = [];
+        baseMetadata.failedDanmakuSegments = [];
+      }
+      await this.jobService.updateMetadata(this.id, baseMetadata);
 
-      // 3. 创建并启动 Highlight 检测（每个 Recording 独立实例）
-      const container = this.app.getApplicationContext();
-      this.highlightService = await container.getAsync(HighlightService);
-      this.highlightService.start(this.id);
-      this.logger.debug('Highlight detector started', { id: this.id });
+      if (this.detectHighlights) {
+        const container = this.app.getApplicationContext();
+        this.highlightService = await container.getAsync(HighlightService);
+        this.highlightService.start(this.id, this.segmentTime);
+        this.logger.debug('Highlight detector started', { id: this.id });
+      }
 
-      // 4. 设置 FFmpeg 事件监听
       this.setupFFmpegHandlers();
-
-      // 5. 初始化心跳时间
       this.lastFFmpegOutputTime = Date.now();
 
-      // 6. 启动心跳检查定时器（在 FFmpeg 启动前就绪）
+      const completionPromise = this.waitForCompletion();
       this.startHeartbeatCheck();
 
-      // 7. 启动 FFmpeg（传入 onOutput 回调用于心跳维护）
       await this.startFFmpegProcess();
-
-      // 8. 启动分片监听
-      this.startSegmentWatcher();
-
-      // 9. 启动弹幕录制（可选）
-      await this.startDanmaku();
-
-      // 10. 设置其他事件监听
       this.setupEventHandlers();
 
-      // 11. 等待录制结束
+      // FFmpeg 录制主链路就绪后立即释放启动信号，并异步启动弹幕旁路
       this.status = 'recording';
+      void this.startDanmakuSidecar(this.danmakuSidecarGeneration);
       this.resolveStarted();
-      const endReason = await this.waitForCompletion();
 
-      // 12. 停止录制
+      const endReason = await completionPromise;
+      if (this.isSuspendingForShutdown) {
+        return;
+      }
+
       await this.stop(endReason);
 
-      // 13. 触发结束事件
       this.emitEnd({
-        reason: endReason,
+        reason: this.segmentArchiveError ? 'failed' : endReason,
         videoSegments: this.videoSegments.length,
         danmakuSegments: this.danmakuSegments.length,
       });
@@ -456,9 +507,9 @@ export class Recording extends EventEmitter {
 
     this.isStopping = true;
     this.streamRecoveryGeneration += 1;
+    this.danmakuSidecarGeneration += 1;
     this.logger.info('Stopping recording', { id: this.id, reason });
 
-    // 停止心跳定时器
     if (this.heartbeatTimer) {
       clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -471,43 +522,88 @@ export class Recording extends EventEmitter {
       clearTimeout(this.ffmpegRestartTimer);
       this.ffmpegRestartTimer = null;
     }
+    if (this.danmakuResolveTimer) {
+      clearTimeout(this.danmakuResolveTimer);
+      this.danmakuResolveTimer = null;
+    }
 
-    // 停止 FFmpeg
-    await this.ffmpeg.stop();
+    let ffmpegStopConfirmed = true;
+    try {
+      await this.ffmpeg.stop();
+    } catch (stopErr) {
+      ffmpegStopConfirmed = false;
+      this.segmentArchiveError = sanitizeUrlQueriesInText(
+        `FFmpeg exit not confirmed during stop: ${
+          stopErr instanceof Error ? stopErr.message : String(stopErr)
+        }`
+      );
+      this.logger.error(this.segmentArchiveError, { id: this.id });
+    }
+    if (ffmpegStopConfirmed && !this.ffmpeg.hasUnexitedProcess()) {
+      await this.finishSegmentWatcher();
+    }
+    await this.metadataWriteChain.catch(() => undefined);
+    if (this.segmentArchiveError) {
+      this.failureReason = this.segmentArchiveError;
+      this.recordingFailed = true;
+      reason = 'failed';
+    }
 
-    // 停止弹幕
-    await this.stopDanmaku();
-
-    // 停止 Highlight 检测
+    void this.stopDanmaku();
     this.highlightService?.stop();
-
-    // 清理监听器
     this.cleanup();
 
     await this.jobService.updateMetadata(this.id, {
       totalSegments: this.videoSegments.length,
+      segmentDurationsMs: { ...this.segmentDurationsMs },
     });
     await this.jobService.updateStatus(this.id, JOB_STATUS.PROCESSING);
 
     const uploadSummary = await this.waitForUploadsToSettle();
-    if (
-      (uploadSummary.failedVideoSegments > 0 ||
-        uploadSummary.failedDanmakuSegments > 0) &&
-      !this.failureReason
-    ) {
+    if (uploadSummary.failedVideoSegments > 0 && !this.failureReason) {
       this.failureReason =
-        'One or more upload jobs failed after recording stopped';
+        'One or more video segment upload jobs failed after recording stopped';
       this.recordingFailed = true;
     }
     if (uploadSummary.timedOut) {
       this.failureReason =
         this.failureReason ||
-        'Timed out waiting for upload jobs to settle after recording stopped';
+        'Timed out waiting for video upload jobs to settle after recording stopped';
       this.recordingFailed = true;
     }
+    if (uploadSummary.failedDanmakuSegments > 0) {
+      this.logger.warn(
+        'Danmaku segment upload(s) failed; settling video recording independently without failing job',
+        {
+          id: this.id,
+          failedDanmakuSegments: uploadSummary.failedDanmakuSegments,
+        }
+      );
+    }
 
-    // 更新最终状态
+    const videoSettled =
+      !this.segmentArchiveError &&
+      !this.hasUnresolvedResumeSegments &&
+      !this.ffmpeg.hasUnexitedProcess() &&
+      (uploadSummary.videoSettled ??
+        (!uploadSummary.timedOut &&
+          uploadSummary.failedVideoSegments === 0 &&
+          uploadSummary.uploadedVideoSegments >=
+            uploadSummary.expectedVideoSegments));
+    const danmakuSettled =
+      uploadSummary.danmakuSettled ??
+      (uploadSummary.failedDanmakuSegments === 0 &&
+        uploadSummary.uploadedDanmakuSegments >=
+          uploadSummary.expectedDanmakuSegments);
+
     const finalStatus = this.getFinalStatus(reason, uploadSummary);
+    await this.jobService
+      .updateMetadata(this.id, {
+        endReason: reason,
+        videoSettled,
+        danmakuSettled,
+      })
+      .catch(() => undefined);
     await this.jobService.updateStatus(
       this.id,
       finalStatus,
@@ -530,16 +626,15 @@ export class Recording extends EventEmitter {
       this.logAbnormalRecorderExit(reason, finalStatus, uploadSummary);
     }
 
-    const hasFailedUploads =
-      uploadSummary.failedVideoSegments > 0 ||
-      uploadSummary.failedDanmakuSegments > 0;
+    const hasFailedVideoUploads = uploadSummary.failedVideoSegments > 0;
 
-    // 只有在上传全部成功时才删除本地源文件
-    if (uploadSummary.settled && !hasFailedUploads) {
-      await this.scheduleCleanup();
+    if (videoSettled && uploadSummary.settled && !hasFailedVideoUploads) {
+      await this.scheduleCleanup(
+        uploadSummary.danmakuSettled !== false ? this.outputDir : this.videoDir
+      );
     } else {
       this.logger.warn(
-        'Skipping cleanup because uploads are not fully successful',
+        'Skipping cleanup because video uploads are not fully successful',
         {
           id: this.id,
           uploadSummary,
@@ -548,20 +643,114 @@ export class Recording extends EventEmitter {
     }
   }
 
-  /**
-   * 获取录制状态
-   */
   getStatus(): RecordingStatus {
     return this.status;
+  }
+
+  isRecovering(): boolean {
+    return Boolean(
+      this.ffmpegRestartTimer ||
+        this.streamRecoveryInFlight ||
+        this.isStreamRecoveryPendingOutput
+    );
+  }
+
+  requestStop(): void {
+    if (this.isStopping) {
+      return;
+    }
+    this.streamRecoveryGeneration += 1;
+    if (this.ffmpegRestartTimer) {
+      clearTimeout(this.ffmpegRestartTimer);
+      this.ffmpegRestartTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.resolveEndReason?.('cancelled');
+  }
+
+  /**
+   * 进程优雅停机挂起：停止当前 FFmpeg 并冲刷已封口分片与检查点，
+   * 保持数据库 Job 为 RECORDING 以便新进程启动后原地续接同一 Job。
+   */
+  async suspendForShutdown(): Promise<void> {
+    if (this.isStopping) {
+      return;
+    }
+    this.isSuspendingForShutdown = true;
+    this.isStopping = true;
+    this.streamRecoveryGeneration += 1;
+    this.danmakuSidecarGeneration += 1;
+
+    if (this.heartbeatTimer) {
+      clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.maxDurationTimer) {
+      clearTimeout(this.maxDurationTimer);
+      this.maxDurationTimer = null;
+    }
+    if (this.ffmpegRestartTimer) {
+      clearTimeout(this.ffmpegRestartTimer);
+      this.ffmpegRestartTimer = null;
+    }
+    if (this.danmakuResolveTimer) {
+      clearTimeout(this.danmakuResolveTimer);
+      this.danmakuResolveTimer = null;
+    }
+
+    let ffmpegExitConfirmed = true;
+    try {
+      await this.ffmpeg.stop();
+    } catch (stopErr) {
+      ffmpegExitConfirmed = false;
+      this.logger.error(
+        'FFmpeg exit not confirmed during shutdown suspend; skipping tail sweep',
+        {
+          id: this.id,
+          error: stopErr instanceof Error ? stopErr.message : String(stopErr),
+        }
+      );
+    }
+    if (ffmpegExitConfirmed && !this.ffmpeg.hasUnexitedProcess()) {
+      await this.finishSegmentWatcher().catch(() => undefined);
+    }
+    await this.metadataWriteChain.catch(() => undefined);
+    await this.stopDanmaku().catch(() => undefined);
+    this.highlightService?.stop();
+    this.cleanup();
+
+    const archivedMapObj = Object.fromEntries(this.archivedSegmentMap);
+    await this.jobService
+      .updateMetadata(this.id, {
+        totalSegments: this.videoSegments.length,
+        recordedSegments: this.segmentCount,
+        lastFFmpegOutputTime: Date.now(),
+        archivedSegmentMap: archivedMapObj,
+        segmentDurationsMs: { ...this.segmentDurationsMs },
+        restartCheckpoint: {
+          pausedAt: new Date().toISOString(),
+          nextSegmentIndex: this.segmentCount,
+          mediaEndUs: this.mediaEndUs,
+          listGeneration: this.listGeneration,
+          knownLocalSegments: Object.keys(archivedMapObj).slice(-512),
+          archivedSegmentMap: archivedMapObj,
+        },
+      })
+      .catch(() => undefined);
+
+    this.resolveEndReason?.('cancelled');
+    if (!ffmpegExitConfirmed || this.ffmpeg.hasUnexitedProcess()) {
+      throw new Error('FFmpeg exit not confirmed during suspendForShutdown');
+    }
   }
 
   waitUntilStarted(): Promise<void> {
     return this.startedPromise;
   }
 
-  /**
-   * 获取录制信息
-   */
   getInfo() {
     return {
       id: this.id,
@@ -578,19 +767,61 @@ export class Recording extends EventEmitter {
 
   // ========== 私有方法 ==========
 
-  /**
-   * 设置 FFmpeg 事件处理器
-   */
   private setupFFmpegHandlers(): void {
     this.ffmpegExitHandler = (event: FFmpegExitEvent) => {
       this.handleFFmpegExit(event);
     };
     this.ffmpeg.on(FFmpegService.EVENT_EXIT, this.ffmpegExitHandler);
+
+    this.ffmpegStreamExpiredHandler = (reason: string) => {
+      this.handleFFmpegStreamExpired(reason);
+    };
+    this.ffmpeg.on(
+      FFmpegService.EVENT_STREAM_EXPIRED,
+      this.ffmpegStreamExpiredHandler
+    );
   }
 
-  /**
-   * 处理 FFmpeg 进程退出
-   */
+  private handleFFmpegStreamExpired(reason: string): void {
+    if (this.isStopping) {
+      return;
+    }
+    void this.runStreamRecovery(async generation => {
+      if (this.isStreamRecoveryCancelled(generation)) {
+        return;
+      }
+      this.logger.warn('Stream playlist expired/404, fast-switching source', {
+        id: this.id,
+        platform: this.platform,
+        streamerId: this.streamerId,
+        reason,
+      });
+      await this.ffmpeg.stop();
+      if (
+        this.isStreamRecoveryCancelled(generation) ||
+        this.ffmpeg.hasUnexitedProcess()
+      ) {
+        if (this.ffmpeg.hasUnexitedProcess()) {
+          this.scheduleFFmpegRestart(
+            { code: null, signal: null, isNatural: false },
+            'ffmpeg_exit',
+            'FFmpeg exit still pending after playlist expiry'
+          );
+        }
+        return;
+      }
+      await this.processListChanges().catch(() => undefined);
+      if (this.isStreamRecoveryCancelled(generation)) {
+        return;
+      }
+      this.scheduleFFmpegRestart(
+        { code: null, signal: null, isNatural: false },
+        'ffmpeg_exit',
+        reason
+      );
+    });
+  }
+
   private handleFFmpegExit(event: FFmpegExitEvent): void {
     if (event.isNatural) {
       void this.runStreamRecovery(generation =>
@@ -603,13 +834,21 @@ export class Recording extends EventEmitter {
         signal: event.signal,
       });
     } else {
-      this.processListChanges().catch(err => {
-        this.logger.error('Failed to process remaining segments', {
-          id: this.id,
-          error: err.message,
+      void this.runStreamRecovery(async generation => {
+        if (this.isStreamRecoveryCancelled(generation)) {
+          return;
+        }
+        await this.processListChanges().catch(err => {
+          this.logger.error('Failed to process remaining segments', {
+            id: this.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
         });
+        if (this.isStreamRecoveryCancelled(generation)) {
+          return;
+        }
+        this.scheduleFFmpegRestart(event, 'ffmpeg_exit');
       });
-      this.scheduleFFmpegRestart(event, 'ffmpeg_exit');
     }
   }
 
@@ -758,7 +997,42 @@ export class Recording extends EventEmitter {
     return code === 'STREAM_OFFLINE';
   }
 
+  private extractCooldownDelayMs(error: unknown): number | null {
+    const pErr = error as Partial<PlatformError> | undefined;
+    const code = typeof pErr?.code === 'string' ? pErr.code : '';
+    const isCooldown =
+      Boolean(pErr?.isCooldown) ||
+      code === 'DOUYIN_BACKOFF' ||
+      code === 'DOUYIN_CAPTCHA_REQUIRED';
+    if (!isCooldown) {
+      return null;
+    }
+    const now = Date.now();
+    if (typeof pErr?.retryAt === 'number' && Number.isFinite(pErr.retryAt)) {
+      const remaining = pErr.retryAt - now;
+      if (remaining > 0) {
+        return Math.min(300_000, Math.max(1000, Math.round(remaining)));
+      }
+    }
+    if (
+      typeof pErr?.retryAfterMs === 'number' &&
+      Number.isFinite(pErr.retryAfterMs) &&
+      pErr.retryAfterMs > 0
+    ) {
+      return Math.min(300_000, Math.max(1000, Math.round(pErr.retryAfterMs)));
+    }
+    const msg = error instanceof Error ? error.message : String(error ?? '');
+    const secMatch = msg.match(/retry in\s+(\d+)\s+seconds/i);
+    if (secMatch) {
+      return Math.min(300_000, Math.max(1000, Number(secMatch[1]) * 1000));
+    }
+    return 15_000;
+  }
+
   private async startFFmpegProcess(): Promise<void> {
+    this.startSegmentWatcher();
+    this.currentGenValidSegments = 0;
+    this.currentGenValidDurationMs = 0;
     this.lastFFmpegFrame = 0;
     this.lastFFmpegMediaTime = 0;
     this.resetHeartbeatTimer();
@@ -775,6 +1049,7 @@ export class Recording extends EventEmitter {
       logger: this.logger,
       failureLogger: this.ffmpegFailureLogger,
       id: this.id,
+      runGeneration: this.activeRunGeneration,
       onOutput: message => {
         this.handleFFmpegOutput(message);
       },
@@ -784,23 +1059,55 @@ export class Recording extends EventEmitter {
   private scheduleFFmpegRestart(
     event: FFmpegExitEvent,
     reason: FFmpegRecoveryReason,
-    lastError = ''
+    lastError = '',
+    cooldownDelayOverrideMs?: number | null
   ): void {
     if (this.ffmpegRestartTimer || this.isStopping) {
       return;
     }
 
-    const safeLastError = sanitizeUrlQueriesInText(lastError);
-    this.ffmpegRestartAttempts += 1;
-
-    if (this.ffmpegRestartAttempts > Recording.MAX_FFMPEG_RESTART_ATTEMPTS) {
+    const now = Date.now();
+    if (this.recoveryWindowStartedAt === 0) {
+      this.recoveryWindowStartedAt = now;
+    } else if (
+      now - this.recoveryWindowStartedAt >
+      Recording.MAX_TOTAL_RECOVERY_WINDOW_MS
+    ) {
+      this.ffmpegRestartAttempts = Recording.MAX_FFMPEG_RESTART_ATTEMPTS + 1;
       this.finishAfterRecoveryLimit(event, reason);
       return;
     }
 
-    const delayMs =
-      Recording.FFMPEG_RESTART_DELAYS_MS[this.ffmpegRestartAttempts - 1];
-    const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+    const safeLastError = sanitizeUrlQueriesInText(lastError);
+    let delayMs: number;
+    const isCooldownWait =
+      typeof cooldownDelayOverrideMs === 'number' &&
+      Number.isFinite(cooldownDelayOverrideMs) &&
+      cooldownDelayOverrideMs > 0;
+
+    if (isCooldownWait) {
+      this.cooldownWaitAttempts += 1;
+      if (this.cooldownWaitAttempts > Recording.MAX_COOLDOWN_WAIT_ATTEMPTS) {
+        this.ffmpegRestartAttempts = Math.max(
+          this.ffmpegRestartAttempts + 1,
+          Recording.MAX_FFMPEG_RESTART_ATTEMPTS + 1
+        );
+        this.finishAfterRecoveryLimit(event, reason);
+        return;
+      }
+      const jitterMs = 400 + Math.floor(Math.random() * 600);
+      delayMs = Math.round(cooldownDelayOverrideMs!) + jitterMs;
+    } else {
+      this.ffmpegRestartAttempts += 1;
+      if (this.ffmpegRestartAttempts > Recording.MAX_FFMPEG_RESTART_ATTEMPTS) {
+        this.finishAfterRecoveryLimit(event, reason);
+        return;
+      }
+      delayMs =
+        Recording.FFMPEG_RESTART_DELAYS_MS[this.ffmpegRestartAttempts - 1];
+    }
+
+    const nextRetryAt = new Date(now + delayMs).toISOString();
 
     if (this.heartbeatTimer) {
       clearTimeout(this.heartbeatTimer);
@@ -811,8 +1118,9 @@ export class Recording extends EventEmitter {
     this.persistStreamRecoveryState({
       streamRecoveryInProgress: true,
       streamRecoveryAttempt: this.ffmpegRestartAttempts,
+      streamRecoveryCooldownAttempt: this.cooldownWaitAttempts,
       streamRecoveryReason: reason,
-      streamRecoveryLastAt: new Date().toISOString(),
+      streamRecoveryLastAt: new Date(now).toISOString(),
       streamRecoveryNextRetryAt: nextRetryAt,
       streamRecoveryLastError: safeLastError,
     });
@@ -822,6 +1130,8 @@ export class Recording extends EventEmitter {
       code: event.code,
       signal: event.signal,
       attempt: this.ffmpegRestartAttempts,
+      cooldownAttempt: this.cooldownWaitAttempts,
+      isCooldownWait,
       maxAttempts: Recording.MAX_FFMPEG_RESTART_ATTEMPTS,
       delayMs,
       reason,
@@ -845,10 +1155,21 @@ export class Recording extends EventEmitter {
     }
 
     try {
+      if (this.ffmpeg.hasUnexitedProcess()) {
+        await this.ffmpeg.stop();
+        if (this.ffmpeg.hasUnexitedProcess()) {
+          throw new Error('Previous FFmpeg process has not exited yet');
+        }
+      }
       await this.refreshStreamUrl();
       if (this.isStreamRecoveryCancelled(recoveryGeneration)) {
         return;
       }
+      await this.finishSegmentWatcher();
+      if (this.isStreamRecoveryCancelled(recoveryGeneration)) {
+        return;
+      }
+      this.hadRestartSinceLastSegment = true;
       await this.startFFmpegProcess();
       if (this.isStreamRecoveryCancelled(recoveryGeneration)) {
         return;
@@ -898,6 +1219,7 @@ export class Recording extends EventEmitter {
       this.logger.error('Failed to restart FFmpeg', {
         id: this.id,
         attempt: this.ffmpegRestartAttempts,
+        cooldownAttempt: this.cooldownWaitAttempts,
         maxAttempts: Recording.MAX_FFMPEG_RESTART_ATTEMPTS,
         reason,
         error: sanitizeUrlQueriesInText(
@@ -905,6 +1227,10 @@ export class Recording extends EventEmitter {
         ),
       });
 
+      const cooldownDelayMs = this.extractCooldownDelayMs(error);
+      if (cooldownDelayMs && this.ffmpegRestartAttempts > 0) {
+        this.ffmpegRestartAttempts -= 1;
+      }
       this.scheduleFFmpegRestart(
         {
           code: null,
@@ -912,7 +1238,8 @@ export class Recording extends EventEmitter {
           isNatural: false,
         },
         'stream_refresh_failed',
-        error instanceof Error ? error.message : String(error)
+        error instanceof Error ? error.message : String(error),
+        cooldownDelayMs
       );
     }
   }
@@ -996,127 +1323,428 @@ export class Recording extends EventEmitter {
     });
   }
 
-  /**
-   * 启动分片监听
-   */
   private startSegmentWatcher(): void {
-    this.listFileWatcher = chokidar.watch(this.pathsConfig.listFilePath, {
-      ignoreInitial: true,
+    if (this.listGeneration > 0) {
+      this.pathsConfig.listFilePath = path.join(
+        this.videoDir,
+        `list-${this.listGeneration}.csv`
+      );
+    } else {
+      this.pathsConfig.listFilePath = path.join(this.videoDir, 'list.csv');
+    }
+    this.listGeneration++;
+    this.activeRunGeneration = this.listGeneration;
+    this.listOffset = 0;
+    const watcher = chokidar.watch(this.pathsConfig.listFilePath, {
+      ignoreInitial: false,
       persistent: true,
     });
+    this.listFileWatcher = watcher;
 
-    this.listFileWatcher.on('change', () => {
+    const onList = () => {
+      if (watcher !== this.listFileWatcher) return;
       this.processListChanges().catch(err => {
         this.logger.warn('Failed to process list changes', {
           id: this.id,
           error: err.message,
         });
       });
-    });
-
-    this.logger.debug('Started watching list.csv', {
-      id: this.id,
-      path: this.pathsConfig.listFilePath,
+    };
+    watcher.on('add', onList);
+    watcher.on('change', onList);
+    watcher.on('error', err => {
+      this.logger.warn('Segment watcher error', {
+        id: this.id,
+        error: String(err),
+      });
     });
   }
 
-  /**
-   * 处理 list.csv 变化
-   */
-  private async processListChanges(): Promise<void> {
-    const record = await this.parseLatestSegment();
-    if (record && !this.knownSegments.has(record.filename)) {
-      this.knownSegments.add(record.filename);
-      await this.handleNewSegment(record.filename, record.duration);
-    }
-  }
-
-  /**
-   * 解析最新的分片记录
-   */
-  private async parseLatestSegment(): Promise<SegmentRecord | null> {
+  private async finishSegmentWatcher(): Promise<void> {
+    const watcher = this.listFileWatcher;
+    const finishedGen = this.activeRunGeneration;
+    if (!watcher) return;
     try {
-      const content = await fs.readFile(this.pathsConfig.listFilePath, 'utf-8');
-      const line = content.trim();
-      if (!line) return null;
-
-      const parts = line.split(',');
-      if (parts.length < 3) return null;
-
-      const filename = parts[0].trim();
-      const startTime = parseFloat(parts[1]);
-      const endTime = parseFloat(parts[2]);
-
-      return { filename, startTime, endTime, duration: endTime - startTime };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return null;
+      try {
+        await watcher.close();
+      } finally {
+        await this.processListChanges(true);
+        await this.reconcileExitedGenerationOrphans(finishedGen);
       }
-      throw error;
+    } catch (error) {
+      this.segmentArchiveError = `Failed to flush video segment list: ${String(
+        error
+      )}`;
+      this.logger.error(this.segmentArchiveError, { id: this.id });
+    } finally {
+      if (this.listFileWatcher === watcher) {
+        this.listFileWatcher = null;
+      }
     }
   }
 
-  /**
-   * 处理新的视频分片
-   */
-  private async handleNewSegment(
-    filename: string,
-    durationSeconds: number
-  ): Promise<void> {
-    const durationMs = Math.round(durationSeconds * 1000);
+  private getExternalQuarantineDir(): string {
+    return path.join(process.cwd(), 'quarantine', this.id);
+  }
 
-    this.logger.debug('New video segment detected', {
+  private async reconcileExitedGenerationOrphans(
+    exitedGen: number
+  ): Promise<void> {
+    if (
+      !exitedGen ||
+      exitedGen < 1 ||
+      this.ffmpeg.isRunning() ||
+      this.ffmpeg.hasUnexitedProcess()
+    ) {
+      return;
+    }
+    const genPrefix = `segment_g${String(exitedGen).padStart(4, '0')}_`;
+    let entries: string[] = [];
+    try {
+      entries = await fs.readdir(this.videoDir);
+    } catch {
+      return;
+    }
+
+    for (const entry of entries.sort()) {
+      if (
+        !entry.startsWith(genPrefix) ||
+        !entry.endsWith('.mkv') ||
+        entry.endsWith('.salvaged.mkv') ||
+        this.knownSegments.has(entry)
+      ) {
+        continue;
+      }
+      const fullPath = path.join(this.videoDir, entry);
+      const st = await fs.stat(fullPath).catch(() => null);
+      if (!st) continue;
+
+      if (st.size === 0) {
+        this.knownSegments.add(entry);
+        await fs.unlink(fullPath).catch(() => undefined);
+        this.logger.debug(
+          'Removed 0-byte orphan segment from exited generation',
+          {
+            id: this.id,
+            filename: entry,
+          }
+        );
+        continue;
+      }
+
+      const salvagedPath = path.join(this.videoDir, `${entry}.salvaged.mkv`);
+      const salvage = await salvageCorruptMatroskaSegment(
+        fullPath,
+        salvagedPath
+      );
+      if (salvage.salvaged && salvage.probe?.durationMs) {
+        try {
+          await fs.rename(salvagedPath, fullPath);
+        } catch (renameErr) {
+          this.segmentArchiveError = sanitizeUrlQueriesInText(
+            `Failed to replace salvaged orphan segment ${entry}: ${String(
+              renameErr
+            )}`
+          );
+          this.logger.error(this.segmentArchiveError, { id: this.id });
+          continue;
+        }
+        this.knownSegments.add(entry);
+        this.logger.warn(
+          'Rescued unlisted orphan tail segment after FFmpeg exit',
+          {
+            id: this.id,
+            filename: entry,
+            durationMs: salvage.probe.durationMs,
+          }
+        );
+        await this.handleNewSegment(
+          entry,
+          salvage.probe.durationMs / 1000,
+          false
+        );
+      } else {
+        const quarantineDir = this.getExternalQuarantineDir();
+        try {
+          await fs.mkdir(quarantineDir, { recursive: true });
+          await fs.rename(fullPath, path.join(quarantineDir, entry));
+          this.knownSegments.add(entry);
+        } catch (quarantineErr) {
+          this.segmentArchiveError = sanitizeUrlQueriesInText(
+            `Failed to move corrupted orphan segment ${entry} to external quarantine: ${String(
+              quarantineErr
+            )}`
+          );
+          this.logger.error(this.segmentArchiveError, { id: this.id });
+          continue;
+        }
+        this.hadRestartSinceLastSegment = true;
+        this.recordCorruptedSegment(entry, 0, 'unlisted_unrecoverable_tail');
+      }
+    }
+  }
+
+  private recordCorruptedSegment(
+    filename: string,
+    durationMs: number,
+    reason: string
+  ): void {
+    this.corruptedSegments.push({
+      filename,
+      durationMs,
+      reason,
+      at: new Date().toISOString(),
+    });
+    this.logger.warn('Quarantined corrupted video segment', {
       id: this.id,
       filename,
-      duration: durationMs,
+      durationMs,
+      reason,
     });
+    void this.jobService
+      .updateMetadata(this.id, {
+        corruptedSegments: this.corruptedSegments.slice(-50),
+      })
+      .catch(() => undefined);
+  }
 
+  private processListChanges(final = false): Promise<void> {
+    const next = this.listReadChain.then(() => this.readClosedSegments(final));
+    this.listReadChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private async readClosedSegments(final: boolean): Promise<void> {
+    const stream = createReadStream(this.pathsConfig.listFilePath, {
+      start: this.listOffset,
+      encoding: 'utf8',
+    });
+    let partial = '';
+    try {
+      for await (const chunk of stream) {
+        const lines = (partial + chunk).split('\n');
+        partial = lines.pop()!;
+        for (const line of lines) {
+          const [filename, start, end] = line.trim().split(',');
+          const duration = Number(end) - Number(start);
+          if (
+            !filename.endsWith('.mkv') ||
+            path.basename(filename) !== filename ||
+            !Number.isFinite(duration) ||
+            duration <= 0
+          ) {
+            this.segmentArchiveError = 'Invalid FFmpeg segment list row';
+            this.logger.error(this.segmentArchiveError, { id: this.id });
+          } else if (!this.knownSegments.has(filename)) {
+            this.knownSegments.add(filename);
+            await this.handleNewSegment(
+              filename,
+              duration,
+              !final && this.ffmpeg.isRunning()
+            );
+          }
+          this.listOffset += Buffer.byteLength(line) + 1;
+        }
+      }
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
+        this.listOffset
+      ) {
+        throw error;
+      }
+    }
+    if (final && partial.trim()) {
+      throw new Error('Incomplete final FFmpeg segment list row');
+    }
+  }
+
+  private async handleNewSegment(
+    filename: string,
+    durationSeconds: number,
+    live = true
+  ): Promise<void> {
     const localPath = path.join(this.videoDir, filename);
+    const hadRestart = this.hadRestartSinceLastSegment;
 
     try {
-      const stats = await fs.stat(localPath);
-      const timestamp = parseVideoSegmentTimestamp(filename) ?? Date.now();
-      const startTimeOffsetMs = this.segmentCount * this.segmentTime * 1000;
+      const startTimeOffsetMs = Math.round(this.mediaEndUs / 1000);
+      if (Number.isFinite(durationSeconds) && durationSeconds > 0) {
+        this.mediaEndUs += Math.round(durationSeconds * 1_000_000);
+      }
+
+      let stats = await fs.stat(localPath);
+      if (stats.size <= 0 || durationSeconds <= 0) {
+        throw new Error('Closed video segment is empty or has no duration');
+      }
+
+      let effectiveDurationSeconds = durationSeconds;
+      const estimatedMs = Math.round(durationSeconds * 1000);
+      const isGenFile = isGenerationSegmentFilename(filename);
+      const shouldInspectIntegrity =
+        isGenFile ||
+        (stats.size >= 64 &&
+          (estimatedMs < 6000 ||
+            estimatedMs > 13500 ||
+            !live ||
+            hadRestart) &&
+          (await hasMatroskaEbmlHeader(localPath)));
+
+      if (shouldInspectIntegrity) {
+        const needsProbe =
+          !live ||
+          hadRestart ||
+          estimatedMs < 6000 ||
+          estimatedMs > 13500 ||
+          this.currentGenValidSegments === 0;
+        if (needsProbe) {
+          const probe = await probeMediaFile(localPath);
+          if (
+            probe.status === 'probe_unavailable' &&
+            !probe.error?.startsWith('ENOENT:')
+          ) {
+            throw new Error(
+              `Transient media probe failure for ${filename}: ${
+                probe.error || 'probe_unavailable'
+              }`
+            );
+          }
+          if (probe.status === 'corrupt') {
+            const salvagedPath = `${localPath}.salvaged.mkv`;
+            const salvage = await salvageCorruptMatroskaSegment(
+              localPath,
+              salvagedPath
+            );
+            if (salvage.salvaged && salvage.probe?.durationMs) {
+              await fs.rename(salvagedPath, localPath);
+              stats = await fs.stat(localPath);
+              effectiveDurationSeconds = salvage.probe.durationMs / 1000;
+              this.mediaEndUs += Math.round(
+                (effectiveDurationSeconds - durationSeconds) * 1_000_000
+              );
+              this.logger.warn('Salvaged corrupted video segment in-place', {
+                id: this.id,
+                filename,
+                salvagedDurationMs: salvage.probe.durationMs,
+              });
+            } else {
+              const quarantineDir = this.getExternalQuarantineDir();
+              await fs.mkdir(quarantineDir, { recursive: true });
+              await fs.rename(localPath, path.join(quarantineDir, filename));
+              this.hadRestartSinceLastSegment = true;
+              this.recordCorruptedSegment(
+                filename,
+                estimatedMs,
+                probe.error || 'missing_valid_video_track'
+              );
+              return;
+            }
+          } else if (probe.status === 'ok' && estimatedMs > 13500) {
+            const gapCheck = await inspectVideoPacketGaps(localPath);
+            if (gapCheck && gapCheck.maxVideoGapMs > 2500) {
+              this.logger.warn(
+                'Detected internal video DTS/PTS jump inside segment',
+                {
+                  id: this.id,
+                  filename,
+                  csvDurationMs: estimatedMs,
+                  maxVideoGapMs: gapCheck.maxVideoGapMs,
+                }
+              );
+            }
+          }
+        }
+      }
+
+      const durationMs = Math.max(
+        1,
+        Math.round(this.mediaEndUs / 1000) - startTimeOffsetMs
+      );
+      const segmentIndex = this.segmentCount++;
+      this.hadRestartSinceLastSegment = false;
+
+      this.logger.debug('New video segment detected', {
+        id: this.id,
+        filename,
+        duration: durationMs,
+      });
+
+      const parsedTs = parseVideoSegmentTimestamp(filename);
+      const birthtimeMs =
+        typeof stats.birthtimeMs === 'number' && stats.birthtimeMs > 0
+          ? Math.round(stats.birthtimeMs)
+          : 0;
+      const mtimeStartMs =
+        typeof stats.mtimeMs === 'number' && stats.mtimeMs > 0
+          ? Math.max(0, Math.round(stats.mtimeMs - durationMs))
+          : Date.now() - durationMs;
+      const timestamp =
+        parsedTs ?? (birthtimeMs > 0 ? birthtimeMs : mtimeStartMs);
+
+      const existingMappedKey = this.archivedSegmentMap.get(filename);
+      const archiveFilename = isGenFile
+        ? formatUtcCanonicalSegmentFilename(timestamp, segmentIndex)
+        : filename;
+      const s3Key =
+        existingMappedKey || `raw/${this.id}/video/${archiveFilename}`;
+      this.archivedSegmentMap.set(filename, s3Key);
+      this.segmentDurationsMs[s3Key] = durationMs;
 
       const segmentInfo: SegmentInfo = {
         id: this.id,
         timestamp,
         type: 'video',
         localPath,
-        s3Key: `raw/${this.id}/video/${filename}`,
+        s3Key,
         size: stats.size,
         duration: durationMs,
       };
 
-      this.segmentCount++;
       this.lastSegmentTime = timestamp;
-      if (stats.size > 0) {
+      if (live && !this.isStopping) {
         this.lastFFmpegOutputTime = Date.now();
-        this.markStreamRecovered();
+        this.currentGenValidSegments += 1;
+        this.currentGenValidDurationMs += durationMs;
+        const minStableMs = Math.min(
+          8000,
+          Math.max(4000, this.segmentTime * 800)
+        );
+        if (
+          this.currentGenValidDurationMs >= minStableMs ||
+          (this.currentGenValidSegments >= 2 &&
+            this.currentGenValidDurationMs >= 5000)
+        ) {
+          this.markStreamRecovered();
+        }
         this.resetHeartbeatTimer();
       }
 
-      // 触发上传
+      const snapshotMap = Object.fromEntries(this.archivedSegmentMap);
+      const snapshotDurations = { ...this.segmentDurationsMs };
+      this.queueSegmentWrite(filename, async () => {
+        await this.jobService.updateMetadata(this.id, {
+          archivedSegmentMap: snapshotMap,
+          segmentDurationsMs: snapshotDurations,
+        });
+      });
+
       const uploadQueue = this.bullFramework.getQueue('upload');
-      if (uploadQueue) {
-        await uploadQueue.addJobToQueue(
-          {
-            id: this.id,
-            s3Key: segmentInfo.s3Key,
-            localPath: segmentInfo.localPath,
-            contentType: 'video/x-matroska',
-            startTimeOffsetMs,
-            durationMs,
-          },
-          {
-            attempts: 2,
-          }
-        );
-        this.logger.debug('Upload job added', {
+      if (!uploadQueue) throw new Error('Video upload queue unavailable');
+      await uploadQueue.addJobToQueue(
+        {
           id: this.id,
           s3Key: segmentInfo.s3Key,
-        });
-      }
+          localPath: segmentInfo.localPath,
+          contentType: 'video/x-matroska',
+          startTimeOffsetMs,
+          durationMs,
+        },
+        { attempts: 2 }
+      );
+      this.logger.debug('Upload job added', {
+        id: this.id,
+        s3Key: segmentInfo.s3Key,
+      });
 
       if (this.transcriptScheduler) {
         await this.transcriptScheduler
@@ -1136,11 +1764,14 @@ export class Recording extends EventEmitter {
       }
 
       this.videoSegments.push(segmentInfo.s3Key);
-      await this.jobService.addSegment(this.id, durationMs);
+      this.queueSegmentWrite(filename, () =>
+        this.jobService.addSegment(this.id, durationMs)
+      );
 
       this.logger.debug('Video segment processed', {
         id: this.id,
         filename,
+        s3Key,
         size: stats.size,
         duration: durationMs,
         segmentCount: this.segmentCount,
@@ -1148,6 +1779,9 @@ export class Recording extends EventEmitter {
 
       this.emit('segment', segmentInfo);
     } catch (error) {
+      this.segmentArchiveError = sanitizeUrlQueriesInText(
+        `Failed to archive video segment ${filename}: ${String(error)}`
+      );
       this.logger.error('Failed to handle new segment', {
         id: this.id,
         filename,
@@ -1156,20 +1790,60 @@ export class Recording extends EventEmitter {
     }
   }
 
-  /**
-   * 启动弹幕录制
-   */
-  private async startDanmaku(): Promise<void> {
-    if (!this.danmakuUrl) {
-      this.logger.debug('Danmaku recording skipped: no danmaku URL', {
-        id: this.id,
-        platform: this.platform,
+  private queueSegmentWrite(
+    filename: string,
+    write: () => Promise<void>
+  ): void {
+    this.metadataWriteChain = this.metadataWriteChain
+      .then(write)
+      .catch(error => {
+        this.segmentArchiveError = sanitizeUrlQueriesInText(
+          `Failed to persist video segment ${filename}: ${String(error)}`
+        );
+        this.logger.error(this.segmentArchiveError, { id: this.id });
       });
+  }
+
+  private async startDanmakuSidecar(generation: number): Promise<void> {
+    if (this.isStopping || generation !== this.danmakuSidecarGeneration) {
       return;
     }
 
     try {
-      this.danmakuService = await this.danmakuManager.start(this.danmakuUrl, {
+      let resolvedUrl = this.danmakuUrl;
+      if (!resolvedUrl && this.resolveDanmakuUrl) {
+        resolvedUrl = await Promise.race([
+          this.resolveDanmakuUrl(),
+          new Promise<string>((_, reject) => {
+            const t = setTimeout(
+              () => reject(new Error('Danmaku URL resolution timed out')),
+              10_000
+            );
+            t.unref?.();
+            this.danmakuResolveTimer = t;
+          }),
+        ]).finally(() => {
+          if (this.danmakuResolveTimer) {
+            clearTimeout(this.danmakuResolveTimer);
+            this.danmakuResolveTimer = null;
+          }
+        });
+      }
+
+      if (this.isStopping || generation !== this.danmakuSidecarGeneration) {
+        return;
+      }
+
+      this.danmakuUrl = resolvedUrl || '';
+      if (!this.danmakuUrl) {
+        this.logger.debug('Danmaku recording skipped: no danmaku URL', {
+          id: this.id,
+          platform: this.platform,
+        });
+        return;
+      }
+
+      const started = await this.danmakuManager.start(this.danmakuUrl, {
         id: this.id,
         platform: this.platform,
         roomId: this.roomId,
@@ -1178,19 +1852,27 @@ export class Recording extends EventEmitter {
         format: 'jsonl',
       });
 
-      this.logger.debug('Danmaku recording started', { id: this.id });
+      if (this.isStopping || generation !== this.danmakuSidecarGeneration) {
+        await this.danmakuManager.stop(this.id).catch(() => undefined);
+        return;
+      }
+
+      this.danmakuService = started;
+      this.attachDanmakuEventHandlers();
+      this.logger.debug('Danmaku sidecar started', { id: this.id });
     } catch (error) {
-      this.logger.warn('Failed to start danmaku recording', {
-        id: this.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      // 弹幕失败不影响录制
+      this.logger.warn(
+        'Danmaku sidecar failed to start; continuing video recording',
+        {
+          id: this.id,
+          error: sanitizeUrlQueriesInText(
+            error instanceof Error ? error.message : String(error)
+          ),
+        }
+      );
     }
   }
 
-  /**
-   * 停止弹幕录制
-   */
   private async stopDanmaku(): Promise<void> {
     if (this.danmakuService) {
       try {
@@ -1206,11 +1888,8 @@ export class Recording extends EventEmitter {
     }
   }
 
-  /**
-   * 处理 FFmpeg 输出（由 FFmpegService 回调）。只有明确的媒体进度才刷新
-   * 心跳；普通诊断和错误 stderr 不能被视为流已恢复。
-   */
   private async handleFFmpegOutput(message?: string): Promise<void> {
+    if (this.isStopping) return;
     if (message) {
       this.captureMediaMetadata(message);
     }
@@ -1221,12 +1900,34 @@ export class Recording extends EventEmitter {
       this.resetHeartbeatTimer();
     }
 
-    // 检查 Job 状态，如果是 STOPPING 则主动停止 FFmpeg
-    const currentJob = await this.jobService.findById(this.id);
-    if (currentJob?.status === JOB_STATUS.STOPPING) {
-      this.logger.info('Job status is STOPPING, stopping FFmpeg');
-      await this.ffmpeg.stop();
+    const now = Date.now();
+    if (this.statusCheckInFlight || now < this.nextStatusCheckAt) {
       return;
+    }
+    this.statusCheckInFlight = true;
+    this.nextStatusCheckAt = now + this.recordingConfig.heartbeatInterval;
+    try {
+      const status = await this.readRecordingStatus();
+      if (status === JOB_STATUS.STOPPING || status === JOB_STATUS.CANCELLED) {
+        this.resolveEndReason?.('cancelled');
+      }
+    } finally {
+      this.statusCheckInFlight = false;
+    }
+  }
+
+  private async readRecordingStatus(): Promise<JobStatus | null | undefined> {
+    try {
+      if (this.jobService.findStatusById) {
+        return await this.jobService.findStatusById(this.id);
+      }
+      return (await this.jobService.findById(this.id))?.status ?? null;
+    } catch (error) {
+      this.logger.warn('Failed to read recording status, will retry', {
+        id: this.id,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+      return undefined;
     }
   }
 
@@ -1235,91 +1936,91 @@ export class Recording extends EventEmitter {
       return false;
     }
 
-    const frameMatch = message.match(/\bframe=\s*(\d+)/i);
-    const timeMatch = message.match(
-      /\btime=\s*(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)/i
+    const previousFrame = this.lastFFmpegFrame;
+    const previousTime = this.lastFFmpegMediaTime;
+    for (const match of message.matchAll(/(?:^|\s)frame=\s*(\d+)/gi)) {
+      this.lastFFmpegFrame = Math.max(this.lastFFmpegFrame, Number(match[1]));
+    }
+    for (const match of message.matchAll(
+      /(?:^|\s)time=\s*(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)/gi
+    )) {
+      const seconds =
+        Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+      this.lastFFmpegMediaTime = Math.max(this.lastFFmpegMediaTime, seconds);
+    }
+    return (
+      this.lastFFmpegFrame > previousFrame ||
+      this.lastFFmpegMediaTime > previousTime
     );
-    const frame = Number(frameMatch?.[1] || 0);
-    const mediaTime = timeMatch
-      ? Number(timeMatch[1]) * 3600 +
-        Number(timeMatch[2]) * 60 +
-        Number(timeMatch[3])
-      : 0;
-    // Reconnection keeps printing the previous non-zero frame/time. Only
-    // advancing media counters are a heartbeat; repeated stats are not data.
-    const advanced =
-      frame > this.lastFFmpegFrame || mediaTime > this.lastFFmpegMediaTime;
-    this.lastFFmpegFrame = Math.max(this.lastFFmpegFrame, frame);
-    this.lastFFmpegMediaTime = Math.max(this.lastFFmpegMediaTime, mediaTime);
-    return advanced;
   }
 
-  /**
-   * 启动心跳检查定时器
-   * 在 FFmpeg 启动前调用，确保心跳保护已就绪
-   */
   private startHeartbeatCheck(): void {
-    // 启动强制超时保护（24小时）
+    const elapsedSinceOriginalStart = Math.max(0, Date.now() - this.startTime);
+    const remainingMaxMs = Math.max(
+      60_000,
+      this.recordingConfig.maxRecordingTime - elapsedSinceOriginalStart
+    );
     this.maxDurationTimer = setTimeout(() => {
       this.logger.warn('Recording max duration reached');
       this.resolveEndReason?.('max_duration');
-    }, this.recordingConfig.maxRecordingTime);
+    }, remainingMaxMs);
 
-    // 启动初始心跳定时器
     this.resetHeartbeatTimer();
   }
 
-  /**
-   * 重置心跳超时定时器
-   * 由 startHeartbeatCheck 初始化，由明确的媒体进度调用
-   */
   private resetHeartbeatTimer(): void {
+    if (this.isStopping) return;
     if (this.heartbeatTimer) {
       clearTimeout(this.heartbeatTimer);
     }
 
     const heartbeatTimer = setTimeout(async () => {
-      // 定时器触发 = FFmpeg 已超时无输出
-      // 检查 Job 状态
-      const currentJob = await this.jobService.findById(this.id);
+      const status = await this.readRecordingStatus();
       if (this.heartbeatTimer !== heartbeatTimer || this.isStopping) {
         return;
       }
 
-      if (!currentJob) {
+      if (status === undefined) {
+        this.resetHeartbeatTimer();
+        return;
+      }
+
+      if (status === null) {
         this.logger.error('Job not found');
         this.resolveEndReason?.('failed');
         return;
       }
 
-      if (
-        currentJob.status === JOB_STATUS.CANCELLED ||
-        currentJob.status === JOB_STATUS.STOPPING
-      ) {
+      if (status === JOB_STATUS.CANCELLED || status === JOB_STATUS.STOPPING) {
         this.resolveEndReason?.('cancelled');
         return;
       }
 
-      if (currentJob.status === JOB_STATUS.FAILED || this.recordingFailed) {
+      if (status === JOB_STATUS.FAILED || this.recordingFailed) {
         this.resolveEndReason?.('failed');
         return;
       }
 
-      await this.handleHeartbeatTimeout();
+      if (this.streamRecoveryInFlight) {
+        this.resetHeartbeatTimer();
+        return;
+      }
+
+      await this.runStreamRecovery(generation =>
+        this.recoverAfterHeartbeatTimeout(generation, heartbeatTimer)
+      );
     }, this.recordingConfig.heartbeatTimeout);
     this.heartbeatTimer = heartbeatTimer;
   }
 
-  private async handleHeartbeatTimeout(): Promise<void> {
-    return await this.runStreamRecovery(generation =>
-      this.recoverAfterHeartbeatTimeout(generation)
-    );
-  }
-
   private async recoverAfterHeartbeatTimeout(
-    recoveryGeneration: number
+    recoveryGeneration: number,
+    heartbeatTimer: NodeJS.Timeout
   ): Promise<void> {
-    if (this.isStreamRecoveryCancelled(recoveryGeneration)) {
+    const stale = () =>
+      this.heartbeatTimer !== heartbeatTimer ||
+      this.isStreamRecoveryCancelled(recoveryGeneration);
+    if (stale()) {
       return;
     }
     const nextAttempt = Math.min(
@@ -1329,7 +2030,7 @@ export class Recording extends EventEmitter {
 
     try {
       this.isStreamRecoveryPendingOutput = true;
-      await this.persistStreamRecoveryStateAsync({
+      await this.persistStreamRecoveryState({
         streamRecoveryInProgress: true,
         streamRecoveryAttempt: nextAttempt,
         streamRecoveryReason: 'heartbeat_timeout',
@@ -1337,12 +2038,12 @@ export class Recording extends EventEmitter {
         streamRecoveryNextRetryAt: '',
         streamRecoveryLastError: '',
       });
-      if (this.isStreamRecoveryCancelled(recoveryGeneration)) {
+      if (stale()) {
         return;
       }
 
       const liveStatus = await this.safeCheckLiveStatus();
-      if (this.isStreamRecoveryCancelled(recoveryGeneration)) {
+      if (stale()) {
         return;
       }
       if (liveStatus && !liveStatus.isLive) {
@@ -1372,10 +2073,7 @@ export class Recording extends EventEmitter {
           error: error instanceof Error ? error.message : String(error),
         });
       }
-      if (this.isStreamRecoveryCancelled(recoveryGeneration)) {
-        return;
-      }
-      if (!this.isStreamRecoveryPendingOutput) {
+      if (stale() || !this.isStreamRecoveryPendingOutput) {
         return;
       }
 
@@ -1451,9 +2149,12 @@ export class Recording extends EventEmitter {
 
     this.isStreamRecoveryPendingOutput = false;
     this.ffmpegRestartAttempts = 0;
+    this.cooldownWaitAttempts = 0;
+    this.recoveryWindowStartedAt = 0;
     this.persistStreamRecoveryState({
       streamRecoveryInProgress: false,
       streamRecoveryAttempt: 0,
+      streamRecoveryCooldownAttempt: 0,
       streamRecoveryReason: '',
       streamRecoveryLastAt: new Date().toISOString(),
       streamRecoveryNextRetryAt: '',
@@ -1462,19 +2163,15 @@ export class Recording extends EventEmitter {
     });
   }
 
-  private persistStreamRecoveryState(metadata: Record<string, any>): void {
-    this.queueStreamRecoveryStateUpdate(metadata).catch(error => {
+  private persistStreamRecoveryState(
+    metadata: Record<string, any>
+  ): Promise<void> {
+    return this.queueStreamRecoveryStateUpdate(metadata).catch(error => {
       this.logger.error('Failed to update stream recovery metadata', {
         id: this.id,
         error: error instanceof Error ? error.message : String(error),
       });
     });
-  }
-
-  private async persistStreamRecoveryStateAsync(
-    metadata: Record<string, any>
-  ): Promise<void> {
-    await this.queueStreamRecoveryStateUpdate(metadata);
   }
 
   private queueStreamRecoveryStateUpdate(
@@ -1487,16 +2184,9 @@ export class Recording extends EventEmitter {
     return update;
   }
 
-  /**
-   * 用于结束录制的 resolve 函数
-   */
   private resolveEndReason: ((reason: RecordingEndReason) => void) | null =
     null;
 
-  /**
-   * 更新心跳到 Job metadata
-   * 节流后的实际执行函数
-   */
   private updateHeartbeatMetadata(): void {
     this.jobService
       .updateMetadata(this.id, {
@@ -1536,14 +2226,9 @@ export class Recording extends EventEmitter {
       });
   }
 
-  /**
-   * 等待录制完成
-   * 返回一个 Promise，当 resolveEndReason 被调用时 resolve
-   */
   private waitForCompletion(): Promise<RecordingEndReason> {
     return new Promise(resolve => {
       this.resolveEndReason = (reason: RecordingEndReason) => {
-        // 清理定时器
         if (this.heartbeatTimer) {
           clearTimeout(this.heartbeatTimer);
           this.heartbeatTimer = null;
@@ -1559,11 +2244,7 @@ export class Recording extends EventEmitter {
     });
   }
 
-  /**
-   * 设置事件处理器
-   */
   private setupEventHandlers(): void {
-    // Highlight 事件
     if (this.highlightService) {
       this.highlightEndedHandler = async (event: any) => {
         try {
@@ -1583,71 +2264,73 @@ export class Recording extends EventEmitter {
       this.highlightService.on('highlight:ended', this.highlightEndedHandler);
     }
 
-    // 弹幕事件
-    if (this.danmakuService) {
-      this.danmakuSegmentHandler = async (segment: any) => {
-        try {
-          const segmentFilename =
-            typeof segment.s3Key === 'string'
-              ? path.basename(segment.s3Key)
-              : path.basename(segment.localPath || `${Date.now()}.jsonl`);
-          const segmentId = segmentFilename.replace(/\.[^.]+$/, '');
-          const s3Key =
-            typeof segment.s3Key === 'string'
-              ? segment.s3Key
-              : `danmaku/${this.id}/${segmentFilename}`;
-
-          this.logger.debug('Danmaku segment completed', {
-            id: this.id,
-            segmentId,
-          });
-
-          const danmakuUploadQueue =
-            this.bullFramework.getQueue('danmaku-upload');
-          if (danmakuUploadQueue) {
-            await danmakuUploadQueue.addJobToQueue(
-              {
-                id: this.id,
-                segmentId,
-                s3Key,
-                localPath: segment.localPath,
-              },
-              {
-                attempts: 2,
-              }
-            );
-          }
-
-          this.danmakuSegments.push(s3Key);
-        } catch (error) {
-          this.logger.error('Failed to process danmaku segment', {
-            id: this.id,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      };
-      this.danmakuService.on('segment', this.danmakuSegmentHandler);
-
-      this.danmakuMessageHandler = (message: any) => {
-        const relativeTimestamp = Date.now() - this.startTime;
-        this.highlightService?.handleDanmaku(message, relativeTimestamp);
-      };
-      this.danmakuService.on('message', this.danmakuMessageHandler);
-
-      this.danmakuErrorHandler = (error: Error) => {
-        this.logger.error('Danmaku error', {
-          id: this.id,
-          error: error.message,
-        });
-      };
-      this.danmakuService.on('error', this.danmakuErrorHandler);
-    }
+    this.attachDanmakuEventHandlers();
   }
 
-  /**
-   * 调度清理任务
-   */
-  private async scheduleCleanup(): Promise<void> {
+  private attachDanmakuEventHandlers(): void {
+    if (!this.danmakuService || this.danmakuSegmentHandler) {
+      return;
+    }
+
+    this.danmakuSegmentHandler = async (segment: any) => {
+      try {
+        const segmentFilename =
+          typeof segment.s3Key === 'string'
+            ? path.basename(segment.s3Key)
+            : path.basename(segment.localPath || `${Date.now()}.jsonl`);
+        const segmentId = segmentFilename.replace(/\.[^.]+$/, '');
+        const s3Key =
+          typeof segment.s3Key === 'string'
+            ? segment.s3Key
+            : `danmaku/${this.id}/${segmentFilename}`;
+
+        this.logger.debug('Danmaku segment completed', {
+          id: this.id,
+          segmentId,
+        });
+
+        const danmakuUploadQueue =
+          this.bullFramework.getQueue('danmaku-upload');
+        if (danmakuUploadQueue) {
+          await danmakuUploadQueue.addJobToQueue(
+            {
+              id: this.id,
+              segmentId,
+              s3Key,
+              localPath: segment.localPath,
+            },
+            {
+              attempts: 2,
+            }
+          );
+        }
+
+        this.danmakuSegments.push(s3Key);
+      } catch (error) {
+        this.logger.error('Failed to process danmaku segment', {
+          id: this.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+    this.danmakuService.on('segment', this.danmakuSegmentHandler);
+
+    this.danmakuMessageHandler = (message: any) => {
+      const relativeTimestamp = Date.now() - this.startTime;
+      this.highlightService?.handleDanmaku(message, relativeTimestamp);
+    };
+    this.danmakuService.on('message', this.danmakuMessageHandler);
+
+    this.danmakuErrorHandler = (error: Error) => {
+      this.logger.error('Danmaku error', {
+        id: this.id,
+        error: error.message,
+      });
+    };
+    this.danmakuService.on('error', this.danmakuErrorHandler);
+  }
+
+  private async scheduleCleanup(targetPath = this.outputDir): Promise<void> {
     const cleanupQueue = this.bullFramework.getQueue('cleanup');
     if (!cleanupQueue) {
       this.logger.warn('Cleanup queue not found', { id: this.id });
@@ -1658,10 +2341,10 @@ export class Recording extends EventEmitter {
       await cleanupQueue.addJobToQueue(
         {
           id: this.id,
-          localPath: this.outputDir,
+          localPath: targetPath,
         },
         {
-          delay: 10 * 60 * 1000, // 10分钟后
+          delay: 10 * 60 * 1000,
         }
       );
 
@@ -1679,27 +2362,24 @@ export class Recording extends EventEmitter {
     }
   }
 
-  /**
-   * 清理资源
-   */
   private cleanup(): void {
-    // 关闭文件监听器
-    this.listFileWatcher?.close();
-    this.listFileWatcher = null;
-
-    // 移除 FFmpeg 事件监听器
     if (this.ffmpegExitHandler) {
       this.ffmpeg.off(FFmpegService.EVENT_EXIT, this.ffmpegExitHandler);
       this.ffmpegExitHandler = null;
     }
+    if (this.ffmpegStreamExpiredHandler) {
+      this.ffmpeg.off(
+        FFmpegService.EVENT_STREAM_EXPIRED,
+        this.ffmpegStreamExpiredHandler
+      );
+      this.ffmpegStreamExpiredHandler = null;
+    }
 
-    // 移除 Highlight 事件监听器
     if (this.highlightService && this.highlightEndedHandler) {
       this.highlightService.off('highlight:ended', this.highlightEndedHandler);
       this.highlightEndedHandler = null;
     }
 
-    // 移除弹幕事件监听器
     if (this.danmakuService) {
       if (this.danmakuSegmentHandler) {
         this.danmakuService.off('segment', this.danmakuSegmentHandler);
@@ -1732,12 +2412,16 @@ export class Recording extends EventEmitter {
           expectedDanmakuSegments: this.danmakuSegments.length,
           uploadedDanmakuSegments: 0,
           failedDanmakuSegments: this.danmakuSegments.length,
+          videoSettled: false,
+          danmakuSettled: false,
           settled: false,
           timedOut: true,
         };
       }
 
-      const uploadedVideoSegments = currentJob.metadata?.uploadedSegments || [];
+      const uploadedVideoSegments = (
+        currentJob.metadata?.uploadedSegments || []
+      ).filter((k: string) => typeof k === 'string' && k.includes('/video/'));
       const failedVideoSegments =
         currentJob.metadata?.failedVideoSegments || [];
       const uploadedDanmakuSegments =
@@ -1745,22 +2429,49 @@ export class Recording extends EventEmitter {
       const failedDanmakuSegments =
         currentJob.metadata?.failedDanmakuSegments || [];
 
+      const expectedVideoSet = new Set(this.videoSegments);
+      const uploadedVideoSet = new Set(uploadedVideoSegments);
+      const failedVideoSet = new Set(failedVideoSegments);
+      let coveredExpectedVideo = 0;
+      let failedExpectedVideo = 0;
+      for (const expectedKey of expectedVideoSet) {
+        if (uploadedVideoSet.has(expectedKey)) {
+          coveredExpectedVideo += 1;
+        } else if (failedVideoSet.has(expectedKey)) {
+          failedExpectedVideo += 1;
+        }
+      }
+      const effectiveFailedVideoCount = Math.max(
+        failedVideoSegments.length,
+        failedExpectedVideo
+      );
+
+      const videoTerminal =
+        coveredExpectedVideo + failedExpectedVideo >= expectedVideoSet.size;
+
+      const videoSettled =
+        !this.hasUnresolvedResumeSegments &&
+        !this.ffmpeg.hasUnexitedProcess() &&
+        coveredExpectedVideo >= expectedVideoSet.size &&
+        effectiveFailedVideoCount === 0;
+      const danmakuSettled =
+        uploadedDanmakuSegments.length >= this.danmakuSegments.length &&
+        failedDanmakuSegments.length === 0;
+
       const summary: UploadSettlementSummary = {
-        expectedVideoSegments: this.videoSegments.length,
-        uploadedVideoSegments: uploadedVideoSegments.length,
-        failedVideoSegments: failedVideoSegments.length,
+        expectedVideoSegments: expectedVideoSet.size,
+        uploadedVideoSegments: coveredExpectedVideo,
+        failedVideoSegments: effectiveFailedVideoCount,
         expectedDanmakuSegments: this.danmakuSegments.length,
         uploadedDanmakuSegments: uploadedDanmakuSegments.length,
         failedDanmakuSegments: failedDanmakuSegments.length,
-        settled:
-          uploadedVideoSegments.length + failedVideoSegments.length >=
-            this.videoSegments.length &&
-          uploadedDanmakuSegments.length + failedDanmakuSegments.length >=
-            this.danmakuSegments.length,
+        videoSettled,
+        danmakuSettled,
+        settled: videoTerminal,
         timedOut: false,
       };
 
-      if (summary.settled) {
+      if (videoTerminal) {
         return summary;
       }
 
@@ -1783,9 +2494,6 @@ export class Recording extends EventEmitter {
     }
   }
 
-  /**
-   * 根据结束原因获取最终状态
-   */
   private getFinalStatus(
     reason: RecordingEndReason,
     uploadSummary?: UploadSettlementSummary
@@ -1811,8 +2519,7 @@ export class Recording extends EventEmitter {
       reason === 'stream_refresh_failed' ||
       this.recordingFailed ||
       uploadSummary?.timedOut ||
-      (uploadSummary?.failedVideoSegments || 0) > 0 ||
-      (uploadSummary?.failedDanmakuSegments || 0) > 0
+      (uploadSummary?.failedVideoSegments || 0) > 0
     ) {
       return JOB_STATUS.FAILED;
     }
@@ -1857,7 +2564,7 @@ export class Recording extends EventEmitter {
       endTime,
       durationMs: endTime - this.startTime,
       streamUrl: sanitizeStreamUrl(this.streamUrl),
-      danmakuUrl: this.danmakuUrl,
+      danmakuUrl: this.danmakuUrl ? sanitizeStreamUrl(this.danmakuUrl) : '',
       requestedQuality: this.requestedQuality,
       effectiveQuality: this.effectiveQuality,
       qualityApplied: this.qualityApplied,

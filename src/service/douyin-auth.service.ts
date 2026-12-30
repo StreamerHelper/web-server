@@ -135,6 +135,7 @@ export interface DouyinBrowserLoginStatus {
   expiresAt: Date;
   updatedAt: Date;
   screenshotUpdatedAt?: Date;
+  visibleWindow?: boolean;
   cookieNames?: string[];
   verifiedAt?: Date;
   error?: string;
@@ -646,7 +647,8 @@ export class DouyinAuthService {
   ): Promise<void> {
     try {
       session.target = await this.browserProfileService.createLoginTarget(
-        session.roomId
+        session.roomId,
+        { interactive: true }
       );
       if (!this.isSessionOperationActive(session)) {
         await this.closeBrowserLoginSession(session);
@@ -717,7 +719,13 @@ export class DouyinAuthService {
     }
 
     const page = session.target?.page;
-    if (!page || page.isClosed()) {
+    if (!page) {
+      return;
+    }
+    if (page.isClosed() || session.target?.browser?.connected === false) {
+      setImmediate(() => {
+        void this.cancelBrowserLogin(session.id).catch(() => undefined);
+      });
       return;
     }
 
@@ -977,7 +985,9 @@ export class DouyinAuthService {
                   ? availableMethods.length > 0
                     ? '抖音要求完成账号二次验证。'
                     : '正在读取抖音提供的验证方式，请稍候。'
-                  : '抖音要求完成安全验证。',
+                  : session.target?.visibleWindow
+                    ? '抖音要求完成安全验证，请直接在本机弹出的浏览器窗口中手动完成验证，完成后系统将自动继续。'
+                    : '抖音要求完成安全验证。',
             };
     }
     session.updatedAt = new Date();
@@ -1353,6 +1363,7 @@ export class DouyinAuthService {
         this.isActiveSession(session.status)
           ? new Date()
           : undefined,
+      visibleWindow: Boolean(session.target?.visibleWindow),
       cookieNames: session.cookieNames,
       verifiedAt: session.verifiedAt,
       error: session.error,

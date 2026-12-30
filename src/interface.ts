@@ -8,6 +8,27 @@ export interface RecordingAutoDeleteSettings {
   delayMinutes?: number;
 }
 
+export type CoverStyleMode = 'custom_upload' | 'video_frame_title';
+export type CoverTextColor = 'gold' | 'white';
+
+export interface CoverLayoutConfig {
+  titleCenterX?: number;
+  titleCenterY?: number;
+  titleScale?: number;
+  eyebrowCenterX?: number;
+  eyebrowCenterY?: number;
+  eyebrowScale?: number;
+}
+
+export interface CoverSettings {
+  mode: CoverStyleMode;
+  titleOverlayEnabled?: boolean;
+  titleTemplate?: string;
+  eyebrowTemplate?: string;
+  textColor?: CoverTextColor;
+  layout?: CoverLayoutConfig;
+}
+
 export interface StreamerInfo {
   id: string;
   streamerId: string;
@@ -33,6 +54,7 @@ export interface StreamerInfo {
     humanType2?: number;
     burnInSubtitles?: boolean;
     collection?: BilibiliCollectionBinding;
+    coverConfig?: CoverSettings;
   };
 }
 
@@ -58,6 +80,7 @@ export interface StreamStatus {
   title: string;
   viewerCount: number;
   startTime?: number;
+  platformSessionKey?: string;
 }
 
 export type JobStatus = (typeof JOB_STATUS)[keyof typeof JOB_STATUS];
@@ -65,6 +88,9 @@ export type JobStatus = (typeof JOB_STATUS)[keyof typeof JOB_STATUS];
 export interface JobSubmissionSummary {
   id: string;
   jobId: string;
+  sourceType?: 'vod';
+  liveSessionId?: string | null;
+  matchedPartIndexes?: number[];
   title: string;
   status: 'pending' | 'uploading' | 'submitting' | 'completed' | 'failed';
   bvid?: string | null;
@@ -105,6 +131,8 @@ export interface JobMetadata {
   resolution?: string;
   bitrate?: number;
   codec?: string;
+  videoSegmentTargetMs?: number;
+  segmentDurationsMs?: Record<string, number>;
   highlights?: Highlight[];
   statistics?: {
     total_chats: number;
@@ -123,10 +151,37 @@ export interface JobMetadata {
   lastSegmentTime?: number; // 最后分片时间戳
   streamRecoveryInProgress?: boolean; // 直播流恢复中，避免巡检误判为孤儿任务
   streamRecoveryAttempt?: number;
+  streamRecoveryCooldownAttempt?: number;
   streamRecoveryReason?: string;
   streamRecoveryLastAt?: string;
   streamRecoveryNextRetryAt?: string;
   streamRecoveryLastError?: string;
+  endReason?: string;
+  platformSessionKey?: string;
+  platformLiveStartedAtMs?: number;
+  confirmedOfflineAfterDrop?: boolean;
+  archivedSegmentMap?: Record<string, string>;
+  transcodeInProgress?: boolean;
+  interruptedByStartupAt?: string | null;
+  resumedCount?: number;
+  pendingAutoSubmissionCheck?: boolean;
+  restartCheckpoint?: {
+    pausedAt?: string;
+    nextSegmentIndex?: number;
+    mediaEndUs?: number;
+    listGeneration?: number;
+    knownLocalSegments?: string[];
+    archivedSegmentMap?: Record<string, string>;
+  } | null;
+  videoSettled?: boolean;
+  danmakuSettled?: boolean;
+  corruptedSegments?: Array<{
+    filename: string;
+    durationMs: number;
+    reason: string;
+    at?: string;
+    detectedAt?: string;
+  }>;
 }
 
 export interface RecordParams {
@@ -329,10 +384,28 @@ export class RecordingError extends Error {
   }
 }
 
+export interface PlatformErrorOptions {
+  retryAfterMs?: number;
+  retryAt?: number;
+  isCooldown?: boolean;
+}
+
 export class PlatformError extends Error {
-  constructor(message: string, public platform: Platform, public code: string) {
+  public retryAfterMs?: number;
+  public retryAt?: number;
+  public isCooldown?: boolean;
+
+  constructor(
+    message: string,
+    public platform: Platform,
+    public code: string,
+    options?: PlatformErrorOptions
+  ) {
     super(message);
     this.name = 'PlatformError';
+    this.retryAfterMs = options?.retryAfterMs;
+    this.retryAt = options?.retryAt;
+    this.isCooldown = options?.isCooldown;
   }
 }
 

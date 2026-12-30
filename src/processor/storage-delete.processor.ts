@@ -156,7 +156,14 @@ export class StorageDeleteProcessor implements IProcessor {
       );
     }
 
-    const submissions = await this.submissionRepository.findByJobId(job.jobId);
+    const submissions =
+      typeof this.submissionRepository.findCoveringSubmissionsForJob ===
+      'function'
+        ? await this.submissionRepository.findCoveringSubmissionsForJob(
+            job.id,
+            job.jobId
+          )
+        : await this.submissionRepository.findByJobId(job.jobId);
     const blockingSubmissions = submissions.filter(submission =>
       this.isSubmissionBlockingDelete(submission)
     );
@@ -219,11 +226,7 @@ export class StorageDeleteProcessor implements IProcessor {
   }
 
   /**
-   * 稿件已经投出去但仍然在 B 站审核中时不删原片。
-   *
-   * 审核可能驳回，而原片是唯一还能重投的素材；之前的实现是“本地 completed
-   * 就立刻删”，HWcx 那次稿件 00:31 完成、00:35 原片就没了，审核期间无法回滚。
-   * 最多延期 24 次（约 6 小时），避免审核长期不通过时无限占用磁盘。
+   * 稿件已经投出去但仍然在 B 站审核中，或者远端分 P 数尚未与本地同步完成时不删原片。
    */
   private async checkArchiveReviewGuard(
     job: Job,
@@ -242,16 +245,70 @@ export class StorageDeleteProcessor implements IProcessor {
     const deferredCount = Number(
       job.metadata?.storageDeleteReviewDeferCount || 0
     );
-    if (deferredCount >= 24) {
-      return null;
-    }
+    const jobVideoKeys = new Set(
+      (job.metadata?.uploadedSegments || []).filter(k => k.includes('/video/'))
+    );
 
     for (const submission of published) {
+      const subParts = submission.parts || [];
+      if (subParts.some(p => p.remoteSynced === false)) {
+        return this.deferDeleteForSubmission(
+          job,
+          data,
+          'submission_remote_sync_pending',
+          [submission]
+        );
+      }
+
+      const coveringParts = subParts.filter(
+        p =>
+          p.jobId === job.jobId ||
+          (p.s3Keys || []).some(k => jobVideoKeys.has(k))
+      );
+      const maxRequiredPartIndex =
+        coveringParts.length > 0
+          ? Math.max(...coveringParts.map(p => Number(p.index || 1)))
+          : Math.max(1, subParts.length);
+
       const info = await this.uploadService.getArchiveInfo({
         bvid: submission.bvid || undefined,
         avid: Number(submission.avid || 0) || undefined,
       });
-      if (info && info.state !== 0) {
+
+      if (!info && subParts.length > 1) {
+        return this.deferDeleteForSubmission(
+          job,
+          data,
+          'archive_remote_verify_unavailable',
+          [submission]
+        );
+      }
+
+      if (
+        info &&
+        Number.isFinite(info.videos) &&
+        info.videos < maxRequiredPartIndex
+      ) {
+        this.logger.warn(
+          'Storage delete blocked because remote Bilibili archive has fewer parts than local submission covering this job',
+          {
+            id: job.id,
+            jobId: job.jobId,
+            submissionId: submission.id,
+            bvid: info.bvid,
+            remoteParts: info.videos,
+            requiredPartIndex: maxRequiredPartIndex,
+          }
+        );
+        return this.deferDeleteForSubmission(
+          job,
+          data,
+          'archive_remote_parts_mismatch',
+          [submission]
+        );
+      }
+
+      if (info && info.state !== 0 && deferredCount < 24) {
         await this.jobService.updateMetadata(job.id, {
           storageDeleteReviewDeferCount: deferredCount + 1,
         });
@@ -340,23 +397,9 @@ export class StorageDeleteProcessor implements IProcessor {
     job: Job,
     autoDelete: RecordingAutoDeleteSettings
   ): Date {
-    const baseTime = this.resolveDeleteBaseTime(job);
-    return new Date(baseTime + autoDelete.delayMinutes! * 60 * 1000);
-  }
-
-  private resolveDeleteBaseTime(job: Job): number {
-    if (job.endTime) {
-      return job.endTime.getTime();
-    }
-
-    const scheduledAt = Date.parse(
-      job.metadata?.storageDeleteScheduledAt || ''
-    );
-    const delayMinutes = job.metadata?.storageDeleteDelayMinutes;
-    if (Number.isFinite(scheduledAt) && Number.isFinite(delayMinutes)) {
-      return scheduledAt - Number(delayMinutes) * 60 * 1000;
-    }
-
-    return job.createdAt?.getTime() || Date.now();
+    const anchor =
+      job.endTime || job.updatedAt || job.createdAt || new Date();
+    const delayMs = Math.max(0, autoDelete.delayMinutes || 0) * 60 * 1000;
+    return new Date(new Date(anchor).getTime() + delayMs);
   }
 }

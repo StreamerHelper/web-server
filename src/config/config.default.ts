@@ -16,6 +16,7 @@ export default {
 
   koa: {
     port: config.app.port,
+    proxy: config.security.trustProxy,
   },
 
   bodyParser: {
@@ -75,6 +76,12 @@ export default {
   },
 
   streamerhelper: {
+    appRole:
+      process.env.APP_ROLE === 'media-worker' ? 'media-worker' : 'backend',
+    mediaWorkerDedicated: process.env.MEDIA_WORKER_DEDICATED === 'true',
+    mediaWorker: config.mediaWorker,
+    security: config.security,
+
     // S3/MinIO 配置
     s3: {
       endpoint: config.s3.endpoint,

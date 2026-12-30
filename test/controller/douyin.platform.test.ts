@@ -83,6 +83,7 @@ describe('DouyinAdapter', () => {
     expect(status).toEqual({
       isLive: true,
       roomId: '742000000000',
+      platformSessionKey: 'douyin:742000000000',
       streamerId: 'douyin-web-rid',
       title: '抖音直播标题',
       viewerCount: 3456,

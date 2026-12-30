@@ -33,11 +33,9 @@ export class UploadProcessor implements IProcessor {
     this.logger.info('Processing upload job', { id, s3Key, localPath });
 
     try {
-      // 检查文件是否存在
       const stats = await fs.stat(localPath);
       this.logger.debug('File stats', { id, s3Key, size: stats.size });
 
-      // 读取文件内容
       const fileContent = await fs.readFile(localPath);
       if (
         s3Key.includes('/video/') &&
@@ -45,14 +43,7 @@ export class UploadProcessor implements IProcessor {
       ) {
         throw new Error('Video segment is empty or changed while reading');
       }
-      this.logger.info('Read file for upload', {
-        id,
-        s3Key,
-        localPath,
-        size: `${(fileContent.length / (1024 * 1024)).toFixed(2)} MB`,
-      });
 
-      // 上传到 S3
       await this.storageService.upload(s3Key, fileContent, contentType);
 
       // 更新 metadata：记录已上传的分片
@@ -81,14 +72,14 @@ export class UploadProcessor implements IProcessor {
       this.logger.info('Upload completed', {
         id,
         s3Key,
-        size: fileContent.length,
+        size: stats.size,
       });
 
       return {
         status: 'completed',
         id,
         s3Key,
-        size: fileContent.length,
+        size: stats.size,
       };
     } catch (error) {
       this.logger.error('Upload failed', {
@@ -98,56 +89,16 @@ export class UploadProcessor implements IProcessor {
         error: error instanceof Error ? error.message : String(error),
       });
 
-      const maxAttempts = job.opts.attempts || 1;
-      const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
+      const maxAttempts = job?.opts?.attempts || 1;
+      const isFinalAttempt = (job?.attemptsMade ?? 0) + 1 >= maxAttempts;
 
       if (isFinalAttempt) {
         await this.jobService.addFailedVideoSegment(id, s3Key);
       }
 
-      // BullMQ 会根据 attempts 配置自动重试
-      // 这里只处理不可重试的错误，或已达最大重试次数后的清理
-      const isRetryable = this.isRetryableError(error);
-
-      if (!isRetryable && isFinalAttempt) {
-        // 不可重试的错误，调度清理
-        const cleanupQueue = this.bullFramework.getQueue('cleanup');
-        if (cleanupQueue) {
-          await cleanupQueue.addJobToQueue({
-            id,
-            localPath,
-          } as any);
-          this.logger.info('Scheduled cleanup for non-retryable upload error', {
-            id,
-            localPath,
-          });
-        }
-      }
-
+      // 严禁在上传失败后删除本地原片：未成功归档至 S3 的分片必须保留在本地磁盘，供重启对账或人工补偿。
       throw error;
     }
-  }
-
-  /**
-   * 判断错误是否可重试
-   * BullMQ 会处理重试次数，这里只判断错误类型
-   */
-  private isRetryableError(error: unknown): boolean {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-
-    // 网络相关错误可重试
-    const retryablePatterns = [
-      'ECONNRESET',
-      'ETIMEDOUT',
-      'ENOTFOUND',
-      'ECONNREFUSED',
-      'socket hang up',
-      'timeout',
-      'Network',
-      '5', // HTTP 5xx 错误
-    ];
-
-    return retryablePatterns.some(pattern => errorMessage.includes(pattern));
   }
 
   private async scheduleTranscriptJob(data: UploadJobData): Promise<void> {

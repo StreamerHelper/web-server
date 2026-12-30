@@ -6,14 +6,20 @@ import { JOB_STATUS, TranscodeJobData } from '../interface';
 import { FFmpegService } from '../service/ffmpeg.service';
 import { JobService } from '../service/job.service';
 import { StorageService } from '../service/storage.service';
+import { downloadVideoSegment, uploadVideoFile } from '../utils/video-file';
+import { videoDurationByMetadata } from '../utils/video-segments';
 
+/**
+ * 转码合并任务处理器
+ * 将录制的视频分段流式下载、校验合并并流式上传到 S3（防止大视频 OOM）
+ */
 @Processor('transcode')
 export class TranscodeProcessor implements IProcessor {
   @Inject()
-  ffmpegService: FFmpegService;
+  storageService: StorageService;
 
   @Inject()
-  storageService: StorageService;
+  ffmpegService: FFmpegService;
 
   @Inject()
   jobService: JobService;
@@ -21,7 +27,6 @@ export class TranscodeProcessor implements IProcessor {
   @Logger()
   private logger: ILogger;
   private tempDir: string | null = null;
-  private downloadedSegments: string[] = [];
 
   async execute(data: TranscodeJobData) {
     const { id, rawPath } = data;
@@ -29,52 +34,55 @@ export class TranscodeProcessor implements IProcessor {
     this.logger.info('Starting transcode job', { id, rawPath });
 
     try {
+      await this.jobService.updateMetadata(id, { transcodeInProgress: true });
       await this.jobService.updateStatus(id, JOB_STATUS.PROCESSING);
 
-      // 创建临时目录
-      this.tempDir = path.join(process.cwd(), 'temp', `${id}-transcode`);
+      this.tempDir = path.join(
+        FFmpegService.getTempRootDir(),
+        `${id}-transcode`
+      );
       await fs.mkdir(this.tempDir, { recursive: true });
 
-      // 列出需要合并的片段
-      const segments = await this.listSegments(rawPath);
+      const job = await this.jobService.findById(id);
+      const rawSegments = await this.listSegments(rawPath);
+      const segments = [...rawSegments].sort((a, b) => a.localeCompare(b));
       this.logger.info('Found segments', { id, count: segments.length });
 
       if (segments.length === 0) {
-        throw new Error('No segments found to merge');
+        throw new Error('No video segments found');
       }
 
-      // 下载所有片段
-      await this.downloadSegments(segments);
+      const paths = await this.downloadSegments(segments);
+      const durations = videoDurationByMetadata(job?.metadata);
 
-      // 合并视频
       const outputPath = path.join(this.tempDir, 'merged.mp4');
       const { duration, fileSize } = await this.ffmpegService.mergeSegments(
-        this.downloadedSegments,
-        outputPath
+        paths,
+        outputPath,
+        segments.map(key => durations.get(key))
       );
 
       this.logger.info('Video merged', { id, duration, fileSize });
 
-      // 上传合并后的视频
       const s3Key = `processed/${id}/full.mp4`;
-      await this.storageService.upload(
+      await uploadVideoFile(
+        this.storageService,
         s3Key,
-        await fs.readFile(outputPath),
+        outputPath,
         'video/mp4'
       );
 
-      // 更新任务
+      this.logger.info('Uploaded merged video', { id, s3Key });
+
       await this.jobService.updateVideoPath(id, s3Key);
-      await this.jobService.updateDuration(id, duration); // duration 已是毫秒
+      await this.jobService.updateDuration(id, duration);
       await this.jobService.updateStatus(id, JOB_STATUS.COMPLETED);
 
-      // 清理资源
-      await this.cleanup();
+      this.logger.info('Transcode job completed', { id });
 
       return {
-        status: JOB_STATUS.COMPLETED,
-        id,
-        outputPath: s3Key,
+        status: 'completed',
+        videoPath: s3Key,
         duration,
         fileSize,
       };
@@ -90,70 +98,40 @@ export class TranscodeProcessor implements IProcessor {
         error instanceof Error ? error.message : String(error)
       );
 
-      // 清理已下载的文件和临时目录
-      await this.cleanup();
-
       throw error;
+    } finally {
+      await this.jobService
+        .updateMetadata(id, { transcodeInProgress: false })
+        .catch(() => undefined);
+      await this.cleanup();
     }
   }
 
-  /**
-   * 列出需要合并的片段
-   */
   private async listSegments(rawPath: string): Promise<string[]> {
-    // rawPath 格式: raw/{id}/video/
-    const prefix = rawPath.replace(/\/$/, '');
-    const allFiles = await this.storageService.list(prefix);
-
-    // 只返回 .mkv 文件（FFmpeg segment 输出格式）
-    return allFiles.filter(f => f.endsWith('.mkv')).sort();
+    const prefix = `${rawPath}video/`;
+    const files = await this.storageService.list(prefix);
+    return files
+      .filter(f => f.endsWith('.mkv') || f.endsWith('.ts') || f.endsWith('.mp4'))
+      .sort();
   }
 
-  /**
-   * 下载所有片段
-   */
-  private async downloadSegments(segments: string[]): Promise<void> {
-    this.logger.info('Downloading segments', { count: segments.length });
-
-    const videoDir = path.join(this.tempDir!, 'video');
-    await fs.mkdir(videoDir, { recursive: true });
-
-    for (const segment of segments) {
-      const filename = path.basename(segment);
-      const localPath = path.join(videoDir, filename);
-
-      try {
-        const data = await this.storageService.download(segment);
-        await fs.writeFile(localPath, data);
-        this.downloadedSegments.push(localPath);
-
-        this.logger.debug('Segment downloaded', { segment, filename });
-      } catch (error) {
-        this.logger.error('Failed to download segment', {
-          segment,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+  private async downloadSegments(segments: string[]): Promise<string[]> {
+    const downloaded: string[] = [];
+    for (let i = 0; i < segments.length; i++) {
+      const s3Key = segments[i];
+      const localPath = path.join(this.tempDir!, `seg_${i}.mkv`);
+      await downloadVideoSegment(this.storageService, s3Key, localPath);
+      downloaded.push(localPath);
     }
-
-    this.logger.info('All segments downloaded', {
-      count: this.downloadedSegments.length,
-    });
+    return downloaded;
   }
 
-  /**
-   * 清理资源
-   */
   private async cleanup(): Promise<void> {
     if (this.tempDir) {
-      try {
-        await fs.rm(this.tempDir, { recursive: true, force: true });
-      } catch (error) {
-        this.logger.warn('Failed to cleanup temp dir', {
-          tempDir: this.tempDir,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+      await fs
+        .rm(this.tempDir, { recursive: true, force: true })
+        .catch(() => {});
+      this.tempDir = null;
     }
   }
 }

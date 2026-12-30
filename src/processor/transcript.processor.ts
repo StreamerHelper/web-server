@@ -5,6 +5,7 @@ import * as path from 'path';
 import { TranscriptJobData, TranscriptUploadJobData } from '../interface/data';
 import { AsrService, AsrServiceOptions } from '../service/asr.service';
 import { StorageService } from '../service/storage.service';
+import { downloadVideoSegment } from '../utils/video-file';
 import { JobService } from '../service/job.service';
 
 @Processor('transcript')
@@ -44,7 +45,6 @@ export class TranscriptProcessor implements IProcessor {
     let tempDir: string | null = null;
 
     try {
-      // TODO: 检查 ASR 服务是否可用
       if (!this.asrService.isAvailable()) {
         this.logger.warn('ASR service is not available, skipping transcript', {
           id,
@@ -58,7 +58,6 @@ export class TranscriptProcessor implements IProcessor {
         };
       }
 
-      // 创建临时目录
       tempDir = path.join(
         process.cwd(),
         'temp',
@@ -67,11 +66,11 @@ export class TranscriptProcessor implements IProcessor {
       await fs.mkdir(tempDir, { recursive: true });
 
       const localVideoPath =
-        preferredLocalVideoPath && (await this.fileExists(preferredLocalVideoPath))
+        preferredLocalVideoPath &&
+        (await this.fileExists(preferredLocalVideoPath))
           ? preferredLocalVideoPath
           : await this.downloadVideoSegment(videoS3Key, tempDir);
 
-      // 调用 ASR 服务进行转录
       const asrOptions: AsrServiceOptions = {
         id,
         outputDir: tempDir,
@@ -104,11 +103,9 @@ export class TranscriptProcessor implements IProcessor {
         startTimeOffsetMs,
       });
 
-      // 保存转录结果到本地
       const localTranscriptPath = path.join(tempDir, `${segmentId}.jsonl`);
       await this.asrService.saveToFile(result, localTranscriptPath);
 
-      // 调度上传任务
       const transcriptUploadQueue =
         this.bullFramework.getQueue('transcript-upload');
       if (transcriptUploadQueue) {
@@ -149,9 +146,6 @@ export class TranscriptProcessor implements IProcessor {
     }
   }
 
-  /**
-   * 清理临时文件
-   */
   private async cleanup(tempDir: string): Promise<void> {
     try {
       await fs.rm(tempDir, { recursive: true, force: true });
@@ -181,8 +175,7 @@ export class TranscriptProcessor implements IProcessor {
   ): Promise<string> {
     const videoFileName = path.basename(videoS3Key);
     const localVideoPath = path.join(tempDir, videoFileName);
-    const videoData = await this.storageService.download(videoS3Key);
-    await fs.writeFile(localVideoPath, videoData);
+    await downloadVideoSegment(this.storageService, videoS3Key, localVideoPath);
 
     this.logger.info('Video segment downloaded for transcript', {
       videoS3Key,

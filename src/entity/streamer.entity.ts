@@ -8,6 +8,7 @@ import {
 } from 'typeorm';
 import {
   BilibiliCollectionBinding,
+  CoverSettings,
   RecordingAutoDeleteSettings,
   RecordingQuality,
   SubmissionRhythmSettings,
@@ -62,6 +63,7 @@ export class Streamer {
     humanType2?: number;
     burnInSubtitles?: boolean;
     collection?: BilibiliCollectionBinding;
+    coverConfig?: CoverSettings;
   };
 
   @Column({ name: 'cover_path', nullable: true, length: 1000 })

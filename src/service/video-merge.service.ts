@@ -6,14 +6,17 @@ import {
   Scope,
   ScopeEnum,
 } from '@midwayjs/core';
-import { spawn } from 'child_process';
 import * as fsPromises from 'fs/promises';
 import { nanoid } from 'nanoid';
-import * as os from 'os';
 import * as path from 'path';
+import dayjs = require('dayjs');
+import { mergeAndVerifyVideoSegments } from '../utils/media-probe';
+import { orderJobSegmentKeys } from '../utils/submission-segments';
+import { downloadVideoSegment, uploadVideoFile } from '../utils/video-file';
+import { videoDurationByMetadata } from '../utils/video-segments';
+import { FFmpegService } from './ffmpeg.service';
 import { JobService } from './job.service';
 import { StorageService } from './storage.service';
-import dayjs = require('dayjs');
 
 @Provide()
 @Scope(ScopeEnum.Request)
@@ -29,8 +32,6 @@ export class VideoMergeService {
 
   /**
    * 合并视频分片并返回下载信息
-   * @param jobId 任务 ID
-   * @param segmentIndexes 要合并的分片索引数组
    */
   async mergeJobVideos(
     jobId: string,
@@ -41,7 +42,6 @@ export class VideoMergeService {
     duration: number;
     size: number;
   }> {
-    // 获取任务信息
     const job = await this.jobService.findById(jobId);
     if (!job) {
       throw new Error('Job not found');
@@ -52,33 +52,39 @@ export class VideoMergeService {
       throw new Error('No video segments found');
     }
 
-    // 验证并排序分片索引
     for (const idx of segmentIndexes) {
       if (idx < 0 || idx >= uploadedSegments.length) {
         throw new Error(`Invalid segment index: ${idx}`);
       }
     }
-    const sortedIndexes = [...segmentIndexes].sort((a, b) => a - b);
+    const sortedIndexes = [...new Set(segmentIndexes)].sort((a, b) => a - b);
 
-    // 创建临时目录
-    const tempDir = path.join(os.tmpdir(), 'video-merge', nanoid());
+    const tempDir = path.join(
+      FFmpegService.getTempRootDir(),
+      'video-merge',
+      nanoid()
+    );
     await fsPromises.mkdir(tempDir, { recursive: true });
 
     try {
-      // 1. 下载分片到临时目录
-      const localSegments: string[] = [];
-      for (const idx of sortedIndexes) {
-        const s3Key = uploadedSegments[idx];
-        const filename = s3Key.split('/').pop() || `segment_${idx}.mkv`;
-        const localPath = path.join(tempDir, filename);
+      const orderedSelectedKeys = orderJobSegmentKeys(
+        sortedIndexes.map(idx => uploadedSegments[idx])
+      );
 
-        this.logger.info('Downloading segment', { idx, s3Key });
-        const buffer = await this.storageService.download(s3Key);
-        await fsPromises.writeFile(localPath, buffer);
+      const localSegments: string[] = [];
+      for (let i = 0; i < orderedSelectedKeys.length; i++) {
+        const s3Key = orderedSelectedKeys[i];
+        const filename = s3Key.split('/').pop() || `segment_${i}.mkv`;
+        const localPath = path.join(
+          tempDir,
+          `${String(i).padStart(6, '0')}_${filename}`
+        );
+
+        this.logger.info('Downloading segment', { i, s3Key });
+        await downloadVideoSegment(this.storageService, s3Key, localPath);
         localSegments.push(localPath);
       }
 
-      // 2. 合并视频
       const mergedFilename = this.generateMergedFilename(job, sortedIndexes);
       const mergedLocalPath = path.join(tempDir, mergedFilename);
 
@@ -87,22 +93,25 @@ export class VideoMergeService {
         outputPath: mergedLocalPath,
       });
 
-      const { duration, fileSize } = await this.mergeSegments(
-        localSegments,
-        mergedLocalPath
-      );
+      const durations = videoDurationByMetadata(job.metadata);
+      const { duration, fileSize } = await mergeAndVerifyVideoSegments({
+        segments: localSegments,
+        durationsMs: orderedSelectedKeys.map(key => durations.get(key)),
+        outputPath: mergedLocalPath,
+        withProcessSlot: fn => FFmpegService.withProcessSlot(fn),
+        applyThreadCap: args => FFmpegService.applyThreadCapToArgs(args),
+        onWarn: (msg, meta) => this.logger.warn(msg, { jobId, ...meta }),
+      });
 
-      // 3. 上传到 S3
       const mergedS3Key = `merged/${jobId}/${mergedFilename}`;
-      const mergedBuffer = await fsPromises.readFile(mergedLocalPath);
-
       this.logger.info('Uploading merged video', {
         s3Key: mergedS3Key,
         size: fileSize,
       });
-      await this.storageService.upload(
+      await uploadVideoFile(
+        this.storageService,
         mergedS3Key,
-        mergedBuffer,
+        mergedLocalPath,
         'video/x-matroska'
       );
 
@@ -113,119 +122,18 @@ export class VideoMergeService {
         size: fileSize,
       };
     } finally {
-      // 清理临时目录
-      try {
-        await fsPromises.rm(tempDir, { recursive: true, force: true });
-      } catch (e) {
-        this.logger.warn('Failed to cleanup temp directory', { tempDir });
-      }
+      await fsPromises
+        .rm(tempDir, { recursive: true, force: true })
+        .catch(() => {});
     }
   }
 
-  /**
-   * 使用 FFmpeg 合并视频分片
-   */
-  private async mergeSegments(
-    segments: string[],
-    outputPath: string
-  ): Promise<{ duration: number; fileSize: number }> {
-    // 创建文件列表
-    const listFile = path.join(path.dirname(outputPath), 'segments.txt');
-    const listContent = segments.map(s => `file '${s}'`).join('\n');
-    await fsPromises.writeFile(listFile, listContent);
-
-    return new Promise((resolve, reject) => {
-      const ffmpeg = spawn('ffmpeg', [
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
-        listFile,
-        '-c',
-        'copy',
-        '-y', // 覆盖输出文件
-        outputPath,
-      ]);
-
-      let stderr = '';
-      ffmpeg.stderr?.on('data', data => {
-        stderr += data.toString();
-        this.logger.debug('FFmpeg merge output', { message: data.toString() });
-      });
-
-      ffmpeg.on('close', async code => {
-        if (code === 0) {
-          try {
-            const stats = await fsPromises.stat(outputPath);
-            const duration = await this.getVideoDuration(outputPath);
-            resolve({ duration, fileSize: stats.size });
-          } catch (e) {
-            reject(e);
-          }
-        } else {
-          reject(new Error(`FFmpeg merge failed with code ${code}: ${stderr}`));
-        }
-      });
-
-      ffmpeg.on('error', err => {
-        reject(new Error(`Failed to spawn ffmpeg: ${err.message}`));
-      });
-    });
-  }
-
-  /**
-   * 获取视频时长
-   */
-  private async getVideoDuration(filePath: string): Promise<number> {
-    return new Promise((resolve, reject) => {
-      const ffprobe = spawn('ffprobe', [
-        '-i',
-        filePath,
-        '-show_entries',
-        'format=duration',
-        '-v',
-        'quiet',
-        '-of',
-        'csv=p=0',
-      ]);
-
-      let output = '';
-      ffprobe.stdout?.on('data', data => {
-        output += data.toString();
-      });
-
-      ffprobe.on('close', code => {
-        if (code === 0) {
-          const duration = parseFloat(output.trim()) * 1000; // 转换为毫秒
-          resolve(duration);
-        } else {
-          reject(new Error(`FFprobe failed with code ${code}`));
-        }
-      });
-
-      ffprobe.on('error', err => {
-        reject(new Error(`Failed to spawn ffprobe: ${err.message}`));
-      });
-    });
-  }
-
-  /**
-   * 生成合并后的文件名
-   */
-  private generateMergedFilename(job: any, indexes: number[]): string {
-    const dateStr = job.startTime
-      ? dayjs(job.startTime).format('YYYY年M月D日_HHmm')
-      : dayjs().format('YYYY年M月D日_HHmm');
-
-    const rangeStr =
-      indexes.length === 1
-        ? `分片${indexes[0] + 1}`
-        : `分片${indexes[0] + 1}-${indexes[indexes.length - 1] + 1}`;
-
-    // sanitize streamerName for filename
-    const safeName = job.streamerName.replace(/[<>:"/\\|?*]/g, '_');
-
-    return `merged_${dateStr}_${safeName}_${rangeStr}.mkv`;
+  private generateMergedFilename(job: any, sortedIndexes: number[]): string {
+    const safeName = (job.streamerName || 'video').replace(
+      /[\\/:*?"<>|\s]+/g,
+      '_'
+    );
+    const timestamp = dayjs().format('YYYYMMDD_HHmmss');
+    return `${safeName}_${timestamp}_${sortedIndexes.length}segments.mkv`;
   }
 }

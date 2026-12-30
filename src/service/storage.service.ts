@@ -116,12 +116,13 @@ export class StorageService {
   }
 
   /**
-   * 上传流
+   * 上传流（支持传入精确 contentLength，避免大视频文件在内存中分块缓冲导致 OOM）
    */
   async uploadStream(
     key: string,
     stream: Readable,
-    contentType?: string
+    contentType?: string,
+    contentLength?: number
   ): Promise<string> {
     try {
       const command = new PutObjectCommand({
@@ -129,6 +130,9 @@ export class StorageService {
         Key: key,
         Body: stream,
         ContentType: contentType,
+        ...(typeof contentLength === 'number' && Number.isFinite(contentLength)
+          ? { ContentLength: contentLength }
+          : {}),
       });
       await this.client.send(command);
       return key;
@@ -183,7 +187,8 @@ export class StorageService {
    */
   async getObjectStream(
     key: string,
-    range?: string
+    range?: string,
+    abortSignal?: AbortSignal
   ): Promise<{
     body: Readable;
     contentType?: string;
@@ -199,7 +204,7 @@ export class StorageService {
         Key: key,
         ...(range ? { Range: range } : {}),
       });
-      const response = await this.client.send(command);
+      const response = await this.client.send(command, { abortSignal });
 
       if (!response.Body) {
         throw new StorageError(
@@ -235,7 +240,10 @@ export class StorageService {
   /**
    * 获取对象元数据
    */
-  async getObjectMetadata(key: string): Promise<{
+  async getObjectMetadata(
+    key: string,
+    abortSignal?: AbortSignal
+  ): Promise<{
     contentLength?: number;
     contentType?: string;
     etag?: string;
@@ -246,7 +254,7 @@ export class StorageService {
         Bucket: this.s3Config.bucket,
         Key: key,
       });
-      const response = await this.client.send(command);
+      const response = await this.client.send(command, { abortSignal });
 
       return {
         contentLength: response.ContentLength,
@@ -262,6 +270,16 @@ export class StorageService {
         true
       );
     }
+  }
+
+  // Only for short-lived, seekable FFmpeg inputs inside the backend.
+  // The internal URL must never be returned to clients or logged.
+  async getPreviewInputUrl(key: string): Promise<string> {
+    return getSignedUrl(
+      this.client,
+      new GetObjectCommand({ Bucket: this.s3Config.bucket, Key: key }),
+      { expiresIn: 90 }
+    );
   }
 
   /**

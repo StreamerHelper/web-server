@@ -108,6 +108,7 @@ export interface DouyinBrowserLoginTarget {
   ownsBrowser: boolean;
   pageMarker: string;
   ownsLocalProfileLease: boolean;
+  visibleWindow: boolean;
 }
 
 interface FrameSnapshot {
@@ -149,8 +150,13 @@ export class DouyinBrowserProfileService {
    * user-data-dir. Callers must release the target with closeTarget(), which
    * never closes that context.
    */
-  async createLoginTarget(roomId?: string): Promise<DouyinBrowserLoginTarget> {
-    const target = await this.createBrowserTarget();
+  async createLoginTarget(
+    roomId?: string,
+    options?: { interactive?: boolean }
+  ): Promise<DouyinBrowserLoginTarget> {
+    const target = await this.createBrowserTarget({
+      interactive: Boolean(options?.interactive),
+    });
     const webRid = roomId?.trim();
     const url = webRid
       ? `https://live.douyin.com/${encodeURIComponent(webRid)}`
@@ -158,6 +164,9 @@ export class DouyinBrowserProfileService {
 
     try {
       await this.navigate(target.page, url);
+      if (target.visibleWindow) {
+        await target.page.bringToFront().catch(() => undefined);
+      }
       return target;
     } catch (error) {
       await this.closeTarget(target);
@@ -1437,12 +1446,18 @@ export class DouyinBrowserProfileService {
     return true;
   }
 
-  private async createBrowserTarget(): Promise<DouyinBrowserLoginTarget> {
+  private async createBrowserTarget(options?: {
+    interactive?: boolean;
+  }): Promise<DouyinBrowserLoginTarget> {
     const puppeteer = await this.importPuppeteer();
     const remoteEndpoint = this.getBrowserEndpoint();
     let browser: Browser;
     let ownsBrowser = false;
     let ownsLocalProfileLease = false;
+    const visibleWindow =
+      Boolean(options?.interactive) &&
+      !remoteEndpoint &&
+      this.isVisibleLoginWindowEnabled();
 
     if (remoteEndpoint) {
       browser = await puppeteer.connect(
@@ -1470,8 +1485,9 @@ export class DouyinBrowserProfileService {
         browser = await puppeteer.launch({
           executablePath,
           userDataDir,
-          headless: true,
-          args: this.buildChromiumLaunchArgs(),
+          headless: !visibleWindow,
+          defaultViewport: visibleWindow ? null : undefined,
+          args: this.buildChromiumLaunchArgs(visibleWindow),
         });
       } catch (error) {
         this.localProfileLease = false;
@@ -1484,7 +1500,18 @@ export class DouyinBrowserProfileService {
     try {
       const browserContext = browser.defaultBrowserContext();
       await this.cleanupOrphanedPages(browserContext);
-      managedPage = await this.createManagedPage(browserContext);
+      const existingPages = visibleWindow
+        ? await browserContext.pages().catch(() => [])
+        : [];
+      managedPage = await this.createManagedPage(browserContext, visibleWindow);
+      if (visibleWindow) {
+        for (const p of existingPages) {
+          if (p !== managedPage.page && !p.isClosed() && p.url() === 'about:blank') {
+            await p.close().catch(() => undefined);
+          }
+        }
+        await managedPage.page.bringToFront().catch(() => undefined);
+      }
       return {
         browser,
         browserContext,
@@ -1492,6 +1519,7 @@ export class DouyinBrowserProfileService {
         ownsBrowser,
         pageMarker: managedPage.pageMarker,
         ownsLocalProfileLease,
+        visibleWindow,
       };
     } catch (error) {
       if (managedPage) {
@@ -1510,7 +1538,8 @@ export class DouyinBrowserProfileService {
   }
 
   private async createManagedPage(
-    browserContext: BrowserContext
+    browserContext: BrowserContext,
+    visibleWindow = false
   ): Promise<DouyinManagedPage> {
     const pageMarker = `${MANAGED_PAGE_MARKER_PREFIX}${Date.now()}:${randomUUID()}`;
     this.activePageMarkers.add(pageMarker);
@@ -1523,11 +1552,13 @@ export class DouyinBrowserProfileService {
       await page.evaluate(marker => {
         (globalThis as any).window.name = marker;
       }, pageMarker);
-      await page.setViewport({
-        width: 1280,
-        height: 800,
-        deviceScaleFactor: 1,
-      });
+      if (!visibleWindow) {
+        await page.setViewport({
+          width: 1280,
+          height: 800,
+          deviceScaleFactor: 1,
+        });
+      }
       return { page, pageMarker };
     } catch (error) {
       if (page && !page.isClosed()) {
@@ -1719,7 +1750,19 @@ export class DouyinBrowserProfileService {
     return dynamicImport('puppeteer-core');
   }
 
-  private buildChromiumLaunchArgs(): string[] {
+  private isVisibleLoginWindowEnabled(): boolean {
+    const visibleFlag = process.env.DOUYIN_LOGIN_VISIBLE_WINDOW?.trim().toLowerCase();
+    if (visibleFlag === 'true' || visibleFlag === '1' || visibleFlag === 'yes') {
+      return true;
+    }
+    const headlessFlag = process.env.DOUYIN_LOGIN_HEADLESS?.trim().toLowerCase();
+    if (headlessFlag === 'false' || headlessFlag === '0' || headlessFlag === 'no') {
+      return true;
+    }
+    return false;
+  }
+
+  private buildChromiumLaunchArgs(visibleWindow = false): string[] {
     const args = [
       '--no-sandbox',
       '--disable-setuid-sandbox',
@@ -1728,6 +1771,9 @@ export class DouyinBrowserProfileService {
       '--no-default-browser-check',
       '--disable-blink-features=AutomationControlled',
     ];
+    if (visibleWindow) {
+      args.push('--window-size=1280,860');
+    }
     const proxy =
       process.env.HTTPS_PROXY ||
       process.env.https_proxy ||

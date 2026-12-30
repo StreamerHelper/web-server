@@ -61,12 +61,9 @@ function getConfigDir(): string {
   return path.join(os.homedir(), '.streamer-helper');
 }
 
-const CONFIG_DIR = getConfigDir();
-const CONFIG_JSON = path.join(CONFIG_DIR, CONFIG_FILENAME);
-
-/** 当前实际使用的配置文件路径 */
+/** 当前实际使用的配置文件路径（动态解析，支持运行时环境变量覆盖） */
 function getConfigFilePath(): string {
-  return CONFIG_JSON;
+  return path.join(getConfigDir(), CONFIG_FILENAME);
 }
 
 // 配置接口定义
@@ -130,6 +127,16 @@ export interface AppConfig {
     douyin: {
       userAgent: string;
     };
+  };
+  mediaWorker: {
+    ffmpegThreads: number;
+    maxConcurrency: number;
+  };
+  security: {
+    authEnabled: boolean;
+    sessionSecret: string;
+    stateDir: string;
+    trustProxy: boolean;
   };
   notice: NoticeConfig;
 }
@@ -195,6 +202,16 @@ const DEFAULT_CONFIG: AppConfig = {
     douyin: {
       userAgent: '',
     },
+  },
+  mediaWorker: {
+    ffmpegThreads: 2,
+    maxConcurrency: 2,
+  },
+  security: {
+    authEnabled: true,
+    sessionSecret: '',
+    stateDir: '',
+    trustProxy: false,
   },
   notice: {
     enabled: false,
@@ -395,6 +412,52 @@ function getEnvOverrides(): Partial<AppConfig> {
     };
   }
 
+  // Media worker
+  if (process.env.FFMPEG_THREADS) {
+    const parsed = parseInt(process.env.FFMPEG_THREADS, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      overrides.mediaWorker = {
+        ...overrides.mediaWorker,
+        ffmpegThreads: parsed,
+      };
+    }
+  }
+  if (process.env.MEDIA_MAX_CONCURRENCY) {
+    const parsed = parseInt(process.env.MEDIA_MAX_CONCURRENCY, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      overrides.mediaWorker = {
+        ...overrides.mediaWorker,
+        maxConcurrency: parsed,
+      };
+    }
+  }
+
+  // Lightweight single-admin security
+  if (process.env.ADMIN_AUTH_ENABLED) {
+    overrides.security = {
+      ...overrides.security,
+      authEnabled: process.env.ADMIN_AUTH_ENABLED !== 'false',
+    };
+  }
+  if (process.env.ADMIN_SESSION_SECRET) {
+    overrides.security = {
+      ...overrides.security,
+      sessionSecret: process.env.ADMIN_SESSION_SECRET,
+    };
+  }
+  if (process.env.SECURITY_STATE_DIR) {
+    overrides.security = {
+      ...overrides.security,
+      stateDir: process.env.SECURITY_STATE_DIR,
+    };
+  }
+  if (process.env.TRUST_PROXY) {
+    overrides.security = {
+      ...overrides.security,
+      trustProxy: process.env.TRUST_PROXY === 'true',
+    };
+  }
+
   const noticeOverrides: Record<string, any> = {};
   if (process.env.NOTICE_ENABLED) {
     noticeOverrides.enabled = process.env.NOTICE_ENABLED !== 'false';
@@ -442,8 +505,9 @@ function getEnvOverrides(): Partial<AppConfig> {
  * 确保配置目录存在
  */
 function ensureConfigDir(): void {
-  if (!fs.existsSync(CONFIG_DIR)) {
-    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  const configDir = getConfigDir();
+  if (!fs.existsSync(configDir)) {
+    fs.mkdirSync(configDir, { recursive: true });
   }
 }
 
@@ -452,13 +516,14 @@ function ensureConfigDir(): void {
  */
 function generateDefaultConfigFile(): void {
   ensureConfigDir();
+  const configPath = getConfigFilePath();
   const defaultContent: AppConfig = {
     ...DEFAULT_CONFIG,
     app: { ...DEFAULT_CONFIG.app, keys: generateRandomKey() },
   };
   const jsonContent = JSON.stringify(defaultContent, null, 2);
-  fs.writeFileSync(CONFIG_JSON, jsonContent + '\n', 'utf-8');
-  console.log(`[Config] Created default config file at: ${CONFIG_JSON}`);
+  fs.writeFileSync(configPath, jsonContent + '\n', 'utf-8');
+  console.log(`[Config] Created default config file at: ${configPath}`);
 }
 
 /**

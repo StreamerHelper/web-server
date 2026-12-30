@@ -57,8 +57,42 @@ interface RoomInfoResponse {
     uid: number;
     title: string;
     online: number;
-    live_time?: number;
+    live_time?: string | number;
   };
+}
+
+export function parseBilibiliLiveTimeMs(
+  raw?: string | number
+): number | undefined {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return undefined;
+    return raw > 1e12 ? Math.round(raw) : Math.round(raw * 1000);
+  }
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed === '0' ||
+    trimmed.startsWith('0000-00-00') ||
+    trimmed.startsWith('1970-01-01 00:00:00')
+  ) {
+    return undefined;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n <= 0) return undefined;
+    return n > 1e12 ? Math.round(n) : Math.round(n * 1000);
+  }
+  const normalized = trimmed.includes('T')
+    ? trimmed
+    : trimmed.replace(' ', 'T');
+  const withTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(normalized)
+    ? normalized
+    : `${normalized}+08:00`;
+  const parsed = Date.parse(withTz);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 /**
@@ -92,14 +126,23 @@ export class BilibiliAdapter implements PlatformAdapter {
     }
 
     const roomInfo = data.data;
+    const isLive = roomInfo.live_status === this.SHOW_STATUS_ONLINE;
+    const startTime = isLive
+      ? parseBilibiliLiveTimeMs(roomInfo.live_time)
+      : undefined;
+    const anchorIdentity = roomInfo.uid || roomInfo.room_id;
 
     return {
-      isLive: roomInfo.live_status === this.SHOW_STATUS_ONLINE,
+      isLive,
       roomId: roomInfo.room_id.toString(),
       streamerId: roomInfo.uid.toString(),
       title: roomInfo.title,
       viewerCount: roomInfo.online || 0,
-      startTime: roomInfo.live_time ? roomInfo.live_time * 1000 : undefined,
+      startTime,
+      platformSessionKey:
+        isLive && startTime
+          ? `bilibili:${anchorIdentity}:${Math.floor(startTime / 1000)}`
+          : undefined,
     };
   }
 
@@ -162,10 +205,14 @@ export class BilibiliAdapter implements PlatformAdapter {
    * B 站直播源带防盗链，校验时必须携带与 FFmpeg 一致的 Referer/Origin。
    */
   private async validateStreamUrl(url: string, roomId: string): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
     try {
       const response = await fetch(url, {
         method: 'HEAD',
         headers: this.buildStreamRequestHeaders(roomId),
+        signal: controller.signal,
       });
       const isValid = response.status < 400;
       if (!isValid) {
@@ -181,6 +228,8 @@ export class BilibiliAdapter implements PlatformAdapter {
         error: error instanceof Error ? error.message : String(error),
       });
       return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -335,9 +384,13 @@ export class BilibiliAdapter implements PlatformAdapter {
     url: string,
     options?: RequestInit
   ): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
     try {
       const response = await fetch(url, {
         ...options,
+        signal: options?.signal ?? controller.signal,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -356,6 +409,8 @@ export class BilibiliAdapter implements PlatformAdapter {
         error: error instanceof Error ? error.message : String(error),
       });
       throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

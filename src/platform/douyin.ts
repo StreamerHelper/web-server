@@ -187,6 +187,21 @@ export class DouyinAdapter implements PlatformAdapter {
   private logger: ILogger;
   private options: DouyinAdapterOptions;
 
+  static hasActiveCooldown(webRid?: string): boolean {
+    const now = Date.now();
+    const globalCircuit = DouyinAdapter.circuits.get(GLOBAL_CIRCUIT_KEY);
+    if (globalCircuit && globalCircuit.retryAt > now) {
+      return true;
+    }
+    if (webRid) {
+      const roomCircuit = DouyinAdapter.circuits.get(webRid);
+      if (roomCircuit && roomCircuit.retryAt > now) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   constructor(logger: ILogger, options?: DouyinAdapterOptions) {
     this.logger = logger;
     this.options = options || {};
@@ -196,13 +211,26 @@ export class DouyinAdapter implements PlatformAdapter {
     const snapshot = await this.fetchRoomSnapshot(streamerId, 'high');
     const { room, webRid, anchor } = snapshot;
 
+    const isLive = this.isLive(room);
+    const startTime =
+      isLive && room.create_time ? Number(room.create_time) * 1000 : undefined;
+    const roomSessionId =
+      (room as any).id_str || ((room as any).id ? String((room as any).id) : '');
+
     return {
-      isLive: this.isLive(room),
+      isLive,
       roomId: this.getRoomId(room, webRid),
       streamerId: webRid,
       title: room.title || room.owner?.nickname || anchor?.nickname || '',
       viewerCount: this.getViewerCount(room),
-      startTime: room.create_time ? room.create_time * 1000 : undefined,
+      startTime,
+      platformSessionKey: isLive
+        ? roomSessionId
+          ? `douyin:${roomSessionId}`
+          : startTime
+          ? `douyin:${webRid}:${Math.floor(startTime / 1000)}`
+          : undefined
+        : undefined,
     };
   }
 
@@ -335,8 +363,11 @@ export class DouyinAdapter implements PlatformAdapter {
     return resolved.url;
   }
 
-  async getDanmakuUrl(): Promise<string> {
-    return '';
+  async getDanmakuUrl(streamerId?: string): Promise<string> {
+    if (!streamerId || !streamerId.trim()) {
+      return '';
+    }
+    return `douyin-ws://${encodeURIComponent(streamerId.trim())}`;
   }
 
   async validateStreamerId(streamerId: string): Promise<boolean> {
@@ -481,7 +512,12 @@ export class DouyinAdapter implements PlatformAdapter {
           retryAfterMs / 1000
         )} seconds.`,
         'douyin',
-        DOUYIN_CAPTCHA_ERROR_CODE
+        DOUYIN_CAPTCHA_ERROR_CODE,
+        {
+          retryAfterMs,
+          retryAt: Date.now() + retryAfterMs,
+          isCooldown: true,
+        }
       );
     }
 
@@ -491,7 +527,12 @@ export class DouyinAdapter implements PlatformAdapter {
         retryAfterMs / 1000
       )} seconds.`,
       'douyin',
-      'ROOM_INFO_ERROR'
+      'ROOM_INFO_ERROR',
+      {
+        retryAfterMs,
+        retryAt: Date.now() + retryAfterMs,
+        isCooldown: true,
+      }
     );
   }
 
@@ -733,7 +774,12 @@ export class DouyinAdapter implements PlatformAdapter {
               RESOLVER_BUSY_RETRY_MS / 1000
             )} seconds.`,
             'douyin',
-            DOUYIN_BACKOFF_ERROR_CODE
+            DOUYIN_BACKOFF_ERROR_CODE,
+            {
+              retryAfterMs: RESOLVER_BUSY_RETRY_MS,
+              retryAt: Date.now() + RESOLVER_BUSY_RETRY_MS,
+              isCooldown: true,
+            }
           );
         }
         throw new Error(`${payload.code}: ${payload.message}`);
@@ -1262,6 +1308,12 @@ export class DouyinAdapter implements PlatformAdapter {
     if (direct) {
       return direct;
     }
+    if (hostname === 'webcast.amemv.com') {
+      const reflowWebRid = await this.resolveWebRidFromReflowUrl(parsed);
+      if (reflowWebRid) {
+        return reflowWebRid;
+      }
+    }
     if (hostname !== 'v.douyin.com') {
       throw new PlatformError(
         'Unsupported Douyin room URL',
@@ -1271,9 +1323,14 @@ export class DouyinAdapter implements PlatformAdapter {
     }
 
     const redirected = await this.resolveRedirect(trimmed);
-    const redirectedRoomId = this.extractRoomIdFromUrl(new URL(redirected));
+    const redirectedUrl = new URL(redirected);
+    const redirectedRoomId = this.extractRoomIdFromUrl(redirectedUrl);
     if (redirectedRoomId) {
       return redirectedRoomId;
+    }
+    const reflowWebRid = await this.resolveWebRidFromReflowUrl(redirectedUrl);
+    if (reflowWebRid) {
+      return reflowWebRid;
     }
 
     throw new PlatformError(
@@ -1281,6 +1338,43 @@ export class DouyinAdapter implements PlatformAdapter {
       'douyin',
       'UNSUPPORTED_URL'
     );
+  }
+
+  private async resolveWebRidFromReflowUrl(url: URL): Promise<string | null> {
+    if (url.hostname.toLowerCase() !== 'webcast.amemv.com') {
+      return null;
+    }
+    const match = /\/douyin\/webcast\/reflow\/(\d+)/i.exec(url.pathname);
+    if (!match?.[1]) {
+      return null;
+    }
+    const internalRoomId = match[1];
+    const secUserId = url.searchParams.get('sec_user_id') || '';
+    const infoUrl = `https://webcast.amemv.com/webcast/room/reflow/info/?type_id=0&live_id=1&room_id=${encodeURIComponent(
+      internalRoomId
+    )}&sec_user_id=${encodeURIComponent(secUserId)}&app_id=1128`;
+    return await this.fetchWithTimeout(
+      infoUrl,
+      {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+          Accept: 'application/json, text/plain, */*',
+        },
+      },
+      async response => {
+        if (!response.ok) return null;
+        const payload = (await response.json().catch(() => null)) as any;
+        const room = payload?.data?.room;
+        const candidate =
+          room?.owner?.web_rid ||
+          payload?.data?.user?.web_rid ||
+          payload?.data?.web_rid;
+        return typeof candidate === 'string' && candidate.trim()
+          ? candidate.trim()
+          : null;
+      }
+    ).catch(() => null);
   }
 
   private extractRoomIdFromUrl(url: URL): string | null {
@@ -1528,12 +1622,18 @@ export class DouyinAdapter implements PlatformAdapter {
       if (!circuit || circuit.retryAt <= now) {
         continue;
       }
+      const retryAfterMs = Math.max(1000, circuit.retryAt - now);
       throw new PlatformError(
         `Douyin resolver is cooling down after ${
           circuit.reason
-        }; retry in ${Math.ceil((circuit.retryAt - now) / 1000)} seconds.`,
+        }; retry in ${Math.ceil(retryAfterMs / 1000)} seconds.`,
         'douyin',
-        DOUYIN_BACKOFF_ERROR_CODE
+        DOUYIN_BACKOFF_ERROR_CODE,
+        {
+          retryAfterMs,
+          retryAt: circuit.retryAt,
+          isCooldown: true,
+        }
       );
     }
   }

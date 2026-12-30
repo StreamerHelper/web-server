@@ -1,5 +1,6 @@
-import { IProcessor, Processor } from '@midwayjs/bullmq';
+import { Framework, IProcessor, Processor } from '@midwayjs/bullmq';
 import { ILogger, Inject, Logger } from '@midwayjs/core';
+import { SubmissionStatus } from '../entity/bilibili-submission.entity';
 import { BilibiliSubmissionService } from '../service/bilibili-submission.service';
 import { BilibiliSubmissionRhythmService } from '../service/bilibili-submission-rhythm.service';
 
@@ -31,6 +32,9 @@ export class BilibiliSubmissionProcessor implements IProcessor {
   @Inject()
   private rhythmService: BilibiliSubmissionRhythmService;
 
+  @Inject()
+  private bullFramework?: Framework;
+
   @Logger()
   private logger: ILogger;
 
@@ -51,13 +55,30 @@ export class BilibiliSubmissionProcessor implements IProcessor {
         finalAttempt
       );
       await this.rhythmService
-        .queueNextForSubmission(submissionId)
+        ?.queueNextForSubmission(submissionId)
         .catch(error => {
           this.logger.error('Failed to schedule next segmented submission', {
             submissionId,
             error: error instanceof Error ? error.message : String(error),
           });
         });
+
+      // 若在当前轮上传/提交期间同一场次并发追加了新的待处理分 P，立即补排下一轮追加编辑
+      if (typeof this.submissionService.getSubmission === 'function') {
+        const latest = await this.submissionService
+          .getSubmission(submissionId)
+          .catch(() => null);
+        if (latest?.status === SubmissionStatus.PENDING) {
+          const queue = this.bullFramework?.getQueue('bilibili-submission');
+          await queue?.addJobToQueue(
+            { submissionId },
+            {
+              attempts: latest.bvid ? 6 : 3,
+              backoff: { type: 'exponential', delay: 60_000 },
+            }
+          );
+        }
+      }
 
       this.logger.info('Bilibili submission job completed', { submissionId });
 

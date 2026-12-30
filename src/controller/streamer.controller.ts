@@ -17,11 +17,13 @@ import {
   StreamerInfo,
 } from '../interface';
 import { PlatformService } from '../service/platform.service';
+import type { RecorderManager } from '../service/recorder.manager';
 import { StorageService } from '../service/storage.service';
 import {
   InvalidStreamerCoverError,
   StreamerService,
 } from '../service/streamer.service';
+import { mergeRecordSettings } from '../utils/record-settings';
 
 @Controller('/api/streamers')
 export class StreamerController {
@@ -39,6 +41,9 @@ export class StreamerController {
 
   @Inject()
   storageService: StorageService;
+
+  @Inject('recorderManager')
+  recorderManager: RecorderManager;
 
   private async serializeStreamer(streamer: any) {
     return this.streamerService.buildStreamerInfo(streamer);
@@ -258,15 +263,23 @@ export class StreamerController {
         return { error: 'Streamer not found' };
       }
 
-      // 更新字段
+      // 更新字段（对 JSON 配置执行增量合并，避免快捷启停或局部更新意外覆盖其他字段）
       const updateData: any = {};
       if (body.name !== undefined) updateData.name = body.name;
       if (body.roomId !== undefined) updateData.roomId = body.roomId;
       if (body.isActive !== undefined) updateData.isActive = body.isActive;
-      if (body.recordSettings !== undefined)
-        updateData.recordSettings = body.recordSettings;
-      if (body.uploadSettings !== undefined)
-        updateData.uploadSettings = body.uploadSettings;
+      if (body.recordSettings !== undefined) {
+        updateData.recordSettings = mergeRecordSettings(
+          streamer.recordSettings,
+          body.recordSettings
+        );
+      }
+      if (body.uploadSettings !== undefined) {
+        updateData.uploadSettings = {
+          ...(streamer.uploadSettings || {}),
+          ...body.uploadSettings,
+        };
+      }
 
       let nextCoverPath = streamer.coverPath;
       let uploadedCoverPath: string | null = null;
@@ -292,6 +305,17 @@ export class StreamerController {
           await this.streamerService.deleteCover(uploadedCoverPath);
         }
         throw error;
+      }
+
+      if (
+        body.isActive === false &&
+        streamer.isActive !== false &&
+        this.recorderManager
+      ) {
+        await this.recorderManager.stopRecording(
+          streamer.platform as Platform,
+          streamer.streamerId
+        );
       }
 
       if (uploadedCoverPath && streamer.coverPath && streamer.coverPath !== uploadedCoverPath) {
@@ -327,6 +351,13 @@ export class StreamerController {
       if (!streamer) {
         this.ctx.status = 404;
         return { error: 'Streamer not found' };
+      }
+
+      if (this.recorderManager) {
+        await this.recorderManager.stopRecording(
+          streamer.platform as Platform,
+          streamer.streamerId
+        );
       }
 
       await this.streamerService.delete(id);

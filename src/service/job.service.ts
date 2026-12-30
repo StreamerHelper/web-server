@@ -1,4 +1,5 @@
 import {
+  Config,
   ILogger,
   Inject,
   Logger,
@@ -18,6 +19,12 @@ import {
 } from '../interface';
 import { BilibiliSubmissionRepository } from '../repository/bilibili-submission.repository';
 import { parseVideoSegmentTimestamp } from '../utils/video-segment-time';
+import { videoDurationByMetadata } from '../utils/video-segments';
+import {
+  JobLiveSessionSummary,
+  LiveSessionOverview,
+  LiveSessionService,
+} from './live-session.service';
 import { StorageService } from './storage.service';
 import { SubmissionTemplateService } from './submission-template.service';
 import dayjs = require('dayjs');
@@ -30,6 +37,9 @@ export interface JobStorageDeletionResult {
 @Provide()
 @Scope(ScopeEnum.Singleton)
 export class JobService {
+  @Config('streamerhelper.appRole')
+  private appRole: 'backend' | 'media-worker';
+
   private interruptedJobsRecovery: Promise<number> | null = null;
 
   private static readonly ARRAY_METADATA_FIELDS = new Set([
@@ -55,14 +65,19 @@ export class JobService {
   @Inject()
   bilibiliSubmissionRepository: BilibiliSubmissionRepository;
 
+  @Inject()
+  liveSessionService?: LiveSessionService;
+
   @Logger()
   private logger: ILogger;
 
-  /**
-   * 创建任务
-   * 如果未提供 jobId，将自动使用 nanoid 生成 12 位随机字符串
-   */
-  async create(data: Partial<Job>): Promise<Job> {
+  async create(
+    data: Partial<Job>,
+    sessionAnchor?: {
+      platformSessionKey?: string;
+      platformLiveStartedAtMs?: number;
+    }
+  ): Promise<Job> {
     await this.recoverInterruptedJobsOnStartup();
 
     this.logger.debug('Creating job', { data });
@@ -75,7 +90,6 @@ export class JobService {
       coverPath = streamer?.coverPath ?? null;
     }
 
-    // 自动生成 jobId（如果未提供）
     const jobData = {
       ...data,
       jobId: data.jobId || this.generateJobId(),
@@ -83,34 +97,46 @@ export class JobService {
     };
 
     const job = this.jobModel.create(jobData);
-    return await this.jobModel.save(job);
+    const saved = await this.jobModel.save(job);
+
+    if (this.liveSessionService) {
+      await this.liveSessionService
+        .attachJobToLiveSession({
+          job: saved,
+          platformSessionKey: sessionAnchor?.platformSessionKey,
+          platformLiveStartedAtMs: sessionAnchor?.platformLiveStartedAtMs,
+        })
+        .catch(err => {
+          this.logger?.warn('Failed to attach job to live session', {
+            jobId: saved.jobId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    }
+
+    return saved;
   }
 
-  /**
-   * 生成 jobId
-   * 使用 nanoid 生成 12 位随机字符串
-   */
   private generateJobId(): string {
     return nanoid(12);
   }
 
-  /**
-   * 根据 ID 查找任务
-   */
   async findById(id: string): Promise<Job | null> {
     return await this.jobModel.findOne({ where: { id } });
   }
 
-  /**
-   * 根据 jobId 查找任务
-   */
+  async findStatusById(id: string): Promise<JobStatus | null> {
+    const job = await this.jobModel.findOne({
+      select: { status: true },
+      where: { id },
+    });
+    return job?.status ?? null;
+  }
+
   async findByJobId(jobId: string): Promise<Job | null> {
     return await this.jobModel.findOne({ where: { jobId } });
   }
 
-  /**
-   * 根据主播和平台查找任务
-   */
   async findByStreamers(
     streamerId: string,
     platform: string
@@ -121,9 +147,6 @@ export class JobService {
     });
   }
 
-  /**
-   * 查找所有任务（带分页）
-   */
   async findAll(
     sortBy: 'createdAt' | 'updatedAt' | 'startTime' | 'endTime' = 'createdAt',
     sortOrder: 'ASC' | 'DESC' = 'DESC',
@@ -131,16 +154,13 @@ export class JobService {
     offset = 0
   ): Promise<{ jobs: Job[]; total: number }> {
     const [jobs, total] = await this.jobModel.findAndCount({
-      order: { [sortBy]: sortOrder },
+      order: { [sortBy]: sortOrder, id: sortOrder },
       take: limit,
       skip: offset,
     });
     return { jobs, total };
   }
 
-  /**
-   * 根据主播 ID 查找任务列表（带分页）
-   */
   async findByStreamerId(
     streamerId: string,
     sortBy: 'createdAt' | 'updatedAt' | 'startTime' | 'endTime' = 'createdAt',
@@ -150,16 +170,13 @@ export class JobService {
   ): Promise<{ jobs: Job[]; total: number }> {
     const [jobs, total] = await this.jobModel.findAndCount({
       where: { streamerId },
-      order: { [sortBy]: sortOrder },
+      order: { [sortBy]: sortOrder, id: sortOrder },
       take: limit,
       skip: offset,
     });
     return { jobs, total };
   }
 
-  /**
-   * 根据状态查找任务（带分页）
-   */
   async findByStatus(
     status: JobStatus,
     sortBy: 'createdAt' | 'updatedAt' | 'startTime' | 'endTime' = 'createdAt',
@@ -169,16 +186,104 @@ export class JobService {
   ): Promise<{ jobs: Job[]; total: number }> {
     const [jobs, total] = await this.jobModel.findAndCount({
       where: { status },
-      order: { [sortBy]: sortOrder },
+      order: { [sortBy]: sortOrder, id: sortOrder },
       take: limit,
       skip: offset,
     });
     return { jobs, total };
   }
 
-  /**
-   * 查找进行中的任务
-   */
+  async findByLiveSessionId(
+    liveSessionId: string,
+    status?: JobStatus,
+    sortBy: 'createdAt' | 'updatedAt' | 'startTime' | 'endTime' = 'createdAt',
+    sortOrder: 'ASC' | 'DESC' = 'DESC',
+    limit = 50,
+    offset = 0
+  ): Promise<{ jobs: Job[]; total: number }> {
+    const jobUuids =
+      (await this.liveSessionService?.getJobUuidsForSession(liveSessionId)) ??
+      [];
+    if (jobUuids.length === 0) {
+      return { jobs: [], total: 0 };
+    }
+
+    const where: Record<string, unknown> = { id: In(jobUuids) };
+    if (status) {
+      where.status = status;
+    }
+
+    const [jobs, total] = await this.jobModel.findAndCount({
+      where,
+      order: { [sortBy]: sortOrder, id: sortOrder },
+      take: limit,
+      skip: offset,
+    });
+    return { jobs, total };
+  }
+
+  async listLiveSessionsWithSubmissions(options?: {
+    streamerId?: string;
+    platform?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{
+    sessions: Array<
+      LiveSessionOverview & { submissions: JobSubmissionSummary[] }
+    >;
+    total: number;
+  }> {
+    if (!this.liveSessionService?.listSessions) {
+      return { sessions: [], total: 0 };
+    }
+
+    const { sessions, total } = await this.liveSessionService.listSessions(
+      options
+    );
+    if (sessions.length === 0) {
+      return { sessions: [], total };
+    }
+
+    const fallbackJobIdsBySessionId = new Map<string, string[]>(
+      sessions.map(s => [s.id, s.jobDisplayIds])
+    );
+    const submissionsMap =
+      typeof this.bilibiliSubmissionRepository
+        ?.findSubmissionsByLiveSessionIds === 'function'
+        ? await this.bilibiliSubmissionRepository.findSubmissionsByLiveSessionIds(
+            sessions.map(s => s.id),
+            fallbackJobIdsBySessionId
+          )
+        : new Map();
+
+    return {
+      sessions: sessions.map(s => {
+        const subs = [...(submissionsMap.get(s.id) ?? [])].sort(
+          (a: any, b: any) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        return {
+          ...s,
+          submissions: subs.map((sub: any) => ({
+            id: sub.id,
+            jobId: sub.jobId,
+            liveSessionId: s.id,
+            title: sub.title,
+            status: sub.status,
+            bvid: sub.bvid,
+            avid: sub.avid,
+            totalParts: sub.totalParts,
+            completedParts: sub.completedParts,
+            lastError: sub.lastError,
+            createdAt: sub.createdAt,
+            updatedAt: sub.updatedAt,
+          })),
+        };
+      }),
+      total,
+    };
+  }
+
   async findActiveJobs(): Promise<Job[]> {
     return await this.jobModel.find({
       where: {
@@ -188,11 +293,8 @@ export class JobService {
     });
   }
 
-  /**
-   * 进程重启后，旧进程中的录制实例和 FFmpeg 子进程已经不存在。
-   * 在本进程首次处理录制任务前，将非终态录制任务一次性收敛为失败。
-   */
   async recoverInterruptedJobsOnStartup(): Promise<number> {
+    if (this.appRole === 'media-worker') return 0;
     if (!this.interruptedJobsRecovery) {
       this.interruptedJobsRecovery = this.markInterruptedJobsAsFailed().catch(
         error => {
@@ -205,6 +307,8 @@ export class JobService {
     return this.interruptedJobsRecovery;
   }
 
+  private static readonly STARTUP_RESUME_WINDOW_MS = 10 * 60 * 1000;
+
   private async markInterruptedJobsAsFailed(): Promise<number> {
     const interruptedStatuses = [
       JOB_STATUS.PENDING,
@@ -212,122 +316,220 @@ export class JobService {
       JOB_STATUS.STOPPING,
       JOB_STATUS.PROCESSING,
     ] as JobStatus[];
-    const result = await this.jobModel.update(
-      { status: In(interruptedStatuses) },
-      {
-        status: JOB_STATUS.FAILED,
-        endTime: new Date(),
-        errorMessage: 'Application restarted before recording completed',
-      }
-    );
-    const affected = result.affected ?? 0;
 
-    if (affected > 0) {
-      this.logger.warn('Recovered interrupted recording jobs on startup', {
-        affected,
+    if (typeof (this.jobModel as any).find !== 'function') {
+      const result = await this.jobModel.update(
+        { status: In(interruptedStatuses) },
+        {
+          status: JOB_STATUS.FAILED,
+          endTime: new Date(),
+          errorMessage: 'Application restarted before recording completed',
+        }
+      );
+      const affected = result.affected ?? 0;
+      if (affected > 0) {
+        this.logger.warn('Recovered interrupted recording jobs on startup', {
+          affected,
+        });
+      }
+      return affected;
+    }
+
+    const candidates = await this.jobModel.find({
+      where: { status: In(interruptedStatuses) },
+    });
+    if (!candidates.length) {
+      return 0;
+    }
+
+    const now = Date.now();
+    const bootIso = new Date(now).toISOString();
+    const failIds: string[] = [];
+    const settleCompleteIds: string[] = [];
+    const resumableJobs: Job[] = [];
+
+    for (const job of candidates) {
+      const uploadedVideoCount = (job.metadata?.uploadedSegments || []).filter(
+        (k: string) => typeof k === 'string' && k.includes('/video/')
+      ).length;
+      const failedVideoCount = (job.metadata?.failedVideoSegments || []).length;
+      const expectedTotal = Number(job.metadata?.totalSegments || 0);
+      const lastActivity = Math.max(
+        Number(job.metadata?.lastFFmpegOutputTime || 0),
+        job.updatedAt ? new Date(job.updatedAt).getTime() : 0
+      );
+
+      if (
+        (job.status === JOB_STATUS.PROCESSING ||
+          job.status === JOB_STATUS.STOPPING) &&
+        !job.metadata?.transcodeInProgress &&
+        expectedTotal > 0 &&
+        uploadedVideoCount >= expectedTotal &&
+        failedVideoCount === 0
+      ) {
+        settleCompleteIds.push(job.id);
+        continue;
+      }
+
+      const hasProgress =
+        (job.segmentCount || 0) > 0 ||
+        uploadedVideoCount > 0 ||
+        Boolean(job.metadata?.restartCheckpoint);
+      if (
+        job.status === JOB_STATUS.RECORDING &&
+        hasProgress &&
+        lastActivity > 0 &&
+        now - lastActivity <= JobService.STARTUP_RESUME_WINDOW_MS
+      ) {
+        resumableJobs.push(job);
+        continue;
+      }
+
+      failIds.push(job.id);
+    }
+
+    let affected = 0;
+
+    if (failIds.length > 0) {
+      const res = await this.jobModel.update(
+        { id: In(failIds) },
+        {
+          status: JOB_STATUS.FAILED,
+          endTime: new Date(now),
+          errorMessage: 'Application restarted before recording completed',
+        }
+      );
+      affected += res.affected ?? failIds.length;
+    }
+
+    for (const id of settleCompleteIds) {
+      await this.jobModel.update(
+        { id },
+        {
+          status: JOB_STATUS.COMPLETED,
+          endTime: new Date(now),
+        }
+      );
+      await this.updateMetadata(id, { videoSettled: true }).catch(
+        () => undefined
+      );
+      void this.liveSessionService
+        ?.refreshSessionFromJob(id)
+        .catch(() => undefined);
+    }
+
+    for (const job of resumableJobs) {
+      await this.updateMetadata(job.id, {
+        interruptedByStartupAt: bootIso,
+      });
+    }
+
+    if (
+      affected > 0 ||
+      settleCompleteIds.length > 0 ||
+      resumableJobs.length > 0
+    ) {
+      this.logger.warn('Processed interrupted recording jobs on startup', {
+        failed: affected,
+        settledCompleted: settleCompleteIds.length,
+        preservedForResume: resumableJobs.length,
       });
     }
 
     return affected;
   }
 
-  /**
-   * 查找特定主播的活跃 Job（RECORDING/STOPPING/PROCESSING 状态）
-   * @param streamerId 主播ID
-   * @param platform 平台
-   * @param heartbeatTimeoutMs 心跳超时时间（毫秒），默认 30 秒
-   * @returns 活跃的 Job，如果不存在或已超时返回 null
-   */
   async findActiveJobForStreamer(
     streamerId: string,
-    platform: string,
-    heartbeatTimeoutMs = 30000
+    platform: string
   ): Promise<Job | null> {
     await this.recoverInterruptedJobsOnStartup();
-
-    // 查找活跃状态的 Job
-    const activeStatuses = [
-      JOB_STATUS.RECORDING,
-      JOB_STATUS.STOPPING,
-      JOB_STATUS.PROCESSING,
-    ] as JobStatus[];
-    const job = await this.jobModel.findOne({
-      where: { streamerId, platform, status: In(activeStatuses) },
-      order: { createdAt: 'DESC' },
-    });
-
-    if (!job) {
-      return null;
-    }
-
-    // 检查心跳（优先使用 metadata.lastFFmpegOutputTime，兜底使用 updatedAt）
-    // updatedAt 会被其他数据库操作更新（如 addSegment），所以优先使用 lastFFmpegOutputTime
-    const now = Date.now();
-    const lastFFmpegOutputTime = job.metadata?.lastFFmpegOutputTime;
-
-    // 如果没有 lastFFmpegOutputTime（Job 可能刚创建），使用 updatedAt 兜底
-    const lastActiveTime = lastFFmpegOutputTime ?? job.updatedAt.getTime();
-    const elapsed = now - lastActiveTime;
-
-    if (elapsed > heartbeatTimeoutMs) {
-      const recoveryStartedAt = job.metadata?.streamRecoveryLastAt
-        ? Date.parse(job.metadata.streamRecoveryLastAt)
-        : job.updatedAt.getTime();
-      const recoveryElapsed = Number.isFinite(recoveryStartedAt)
-        ? now - recoveryStartedAt
-        : Number.POSITIVE_INFINITY;
-      const nextRetryAt = job.metadata?.streamRecoveryNextRetryAt
-        ? Date.parse(job.metadata.streamRecoveryNextRetryAt)
-        : Number.NaN;
-      const nextRetryGraceMs = Math.max(heartbeatTimeoutMs * 2, 60000);
-      const isNearNextRetry =
-        Number.isFinite(nextRetryAt) && now - nextRetryAt <= nextRetryGraceMs;
-      const recoveryGraceMs = Math.max(heartbeatTimeoutMs * 10, 120000);
-
-      if (
-        job.metadata?.streamRecoveryInProgress &&
-        (recoveryElapsed <= recoveryGraceMs || isNearNextRetry)
-      ) {
-        this.logger.warn(
-          'Job heartbeat timeout while stream recovery is active',
-          {
-            jobId: job.jobId,
-            streamerId,
-            platform,
-            elapsed,
-            heartbeatTimeoutMs,
-            recoveryElapsed,
-            recoveryGraceMs,
-            nextRetryAt: job.metadata.streamRecoveryNextRetryAt,
-            nextRetryGraceMs,
-            recoveryAttempt: job.metadata.streamRecoveryAttempt,
-          }
-        );
-        return job;
-      }
-
-      // 检查异常崩溃导致的孤儿 Job，并更新其状态
-      this.logger.warn('Job heartbeat timeout, marking as failed', {
-        jobId: job.jobId,
+    return this.jobModel.findOne({
+      where: {
         streamerId,
         platform,
-        elapsed,
-        heartbeatTimeoutMs,
-      });
-      await this.updateStatus(
-        job.id,
-        JOB_STATUS.FAILED,
-        `Heartbeat timeout: ${elapsed}ms elapsed`
-      );
-      return null;
-    }
-
-    return job;
+        status: In([
+          JOB_STATUS.PENDING,
+          JOB_STATUS.RECORDING,
+          JOB_STATUS.STOPPING,
+          JOB_STATUS.PROCESSING,
+        ]),
+      },
+      order: { createdAt: 'DESC' },
+    });
   }
 
-  /**
-   * 更新任务状态
-   */
+  async findRecentStreamerJobs(
+    streamerId: string,
+    platform: string,
+    limit = 3
+  ): Promise<Job[]> {
+    if (typeof (this.jobModel as any).find !== 'function') {
+      return [];
+    }
+    return this.jobModel.find({
+      where: {
+        streamerId,
+        platform: platform as any,
+      },
+      order: { createdAt: 'DESC' },
+      take: Math.max(1, Math.min(20, limit)),
+    });
+  }
+
+  async reclaimOrphanedRecording(
+    job: Job,
+    heartbeatTimeoutMs: number
+  ): Promise<boolean> {
+    if (this.appRole === 'media-worker') return false;
+    const now = Date.now();
+    const lastActivity = Math.max(
+      job.metadata?.lastFFmpegOutputTime ?? 0,
+      job.updatedAt.getTime()
+    );
+    const elapsed = now - lastActivity;
+    if (elapsed <= heartbeatTimeoutMs) return false;
+
+    if (job.metadata?.streamRecoveryInProgress) {
+      const recoveryStartedAt = job.metadata.streamRecoveryLastAt
+        ? Date.parse(job.metadata.streamRecoveryLastAt)
+        : job.updatedAt.getTime();
+      const nextRetryAt = Date.parse(
+        job.metadata.streamRecoveryNextRetryAt || ''
+      );
+      if (
+        now - recoveryStartedAt <= Math.max(heartbeatTimeoutMs * 10, 120000) ||
+        now - nextRetryAt <= Math.max(heartbeatTimeoutMs * 2, 60000)
+      ) {
+        return false;
+      }
+    }
+
+    const result = await this.jobModel.update(
+      {
+        id: job.id,
+        status: job.status,
+        updatedAt: LessThan(new Date(now - heartbeatTimeoutMs)),
+      },
+      {
+        status: JOB_STATUS.FAILED,
+        endTime: new Date(now),
+        errorMessage: `Heartbeat timeout: ${elapsed}ms elapsed`,
+      }
+    );
+    if (!result.affected) return false;
+    this.logger.warn('Reclaimed stale recording without an owner', {
+      jobId: job.jobId,
+      streamerId: job.streamerId,
+      platform: job.platform,
+      elapsed,
+    });
+    void this.liveSessionService
+      ?.refreshSessionFromJob(job.id)
+      .catch(() => undefined);
+    return true;
+  }
+
   async updateStatus(
     id: string,
     status: JobStatus,
@@ -338,7 +540,19 @@ export class JobService {
       updateData.errorMessage = errorMessage;
     }
     if (status === JOB_STATUS.RECORDING && !updateData.startTime) {
-      updateData.startTime = new Date();
+      if (typeof this.jobModel.findOne === 'function') {
+        const existing = await this.jobModel
+          .findOne({
+            where: { id },
+            select: { id: true, startTime: true } as any,
+          })
+          .catch(() => null);
+        if (!existing?.startTime) {
+          updateData.startTime = new Date();
+        }
+      } else {
+        updateData.startTime = new Date();
+      }
     }
     if (
       status === JOB_STATUS.COMPLETED ||
@@ -348,11 +562,11 @@ export class JobService {
       updateData.endTime = new Date();
     }
     await this.jobModel.update({ id }, updateData);
+    void this.liveSessionService
+      ?.refreshSessionFromJob(id)
+      .catch(() => undefined);
   }
 
-  /**
-   * 更新任务元数据
-   */
   async updateMetadata(
     id: string,
     metadata: Record<string, any>
@@ -372,23 +586,14 @@ export class JobService {
     );
   }
 
-  /**
-   * 更新视频路径
-   */
   async updateVideoPath(id: string, videoPath: string): Promise<void> {
     await this.jobModel.update({ id }, { videoPath });
   }
 
-  /**
-   * 更新弹幕路径
-   */
   async updateDanmakuPath(id: string, danmakuPath: string): Promise<void> {
     await this.jobModel.update({ id }, { danmakuPath });
   }
 
-  /**
-   * 增加片段计数和时长
-   */
   async addSegment(id: string, duration?: number): Promise<void> {
     await this.jobModel.query(
       `
@@ -400,32 +605,26 @@ export class JobService {
       `,
       [id, duration || 0]
     );
+    void this.liveSessionService
+      ?.refreshSessionFromJob(id)
+      .catch(() => undefined);
   }
 
-  /**
-   * 更新任务时长
-   */
   async updateDuration(id: string, duration: number): Promise<void> {
     await this.jobModel.update({ id }, { duration });
+    void this.liveSessionService
+      ?.refreshSessionFromJob(id)
+      .catch(() => undefined);
   }
 
-  /**
-   * 添加已上传分片到 metadata
-   */
   async addUploadedSegment(id: string, s3Key: string): Promise<void> {
     await this.appendMetadataArrayValue(id, 'uploadedSegments', s3Key, true);
   }
 
-  /**
-   * 添加最终失败的视频分片到 metadata
-   */
   async addFailedVideoSegment(id: string, s3Key: string): Promise<void> {
     await this.appendMetadataArrayValue(id, 'failedVideoSegments', s3Key, true);
   }
 
-  /**
-   * 添加已上传弹幕分片到 metadata
-   */
   async addUploadedDanmakuSegment(id: string, s3Key: string): Promise<void> {
     await this.appendMetadataArrayValue(
       id,
@@ -435,9 +634,6 @@ export class JobService {
     );
   }
 
-  /**
-   * 添加最终失败的弹幕分片到 metadata
-   */
   async addFailedDanmakuSegment(id: string, s3Key: string): Promise<void> {
     await this.appendMetadataArrayValue(
       id,
@@ -447,16 +643,10 @@ export class JobService {
     );
   }
 
-  /**
-   * 追加高光到 metadata
-   */
   async addHighlight(id: string, highlight: Highlight): Promise<void> {
     await this.appendMetadataArrayValue(id, 'highlights', highlight, false);
   }
 
-  /**
-   * 取消任务
-   */
   async cancel(id: string): Promise<void> {
     await this.jobModel.update(
       { id },
@@ -466,7 +656,14 @@ export class JobService {
 
   async attachSubmissionSummaries<T extends Job>(
     jobs: T[]
-  ): Promise<Array<T & { submissions: JobSubmissionSummary[] }>> {
+  ): Promise<
+    Array<
+      T & {
+        submissions: JobSubmissionSummary[];
+        liveSession?: JobLiveSessionSummary | null;
+      }
+    >
+  > {
     if (jobs.length === 0) {
       return [];
     }
@@ -474,41 +671,123 @@ export class JobService {
     const jobIds = Array.from(
       new Set(jobs.map(job => job.jobId).filter(Boolean))
     );
-    const submissions = this.bilibiliSubmissionRepository?.findByJobIds
-      ? await this.bilibiliSubmissionRepository.findByJobIds(jobIds)
-      : [];
-    const submissionsByJobId = new Map<string, JobSubmissionSummary[]>();
+    const jobUuids = Array.from(
+      new Set(jobs.map(job => job.id).filter(Boolean))
+    );
+    const [directSubmissions, sessionMap] = await Promise.all([
+      this.bilibiliSubmissionRepository?.findByJobIds
+        ? this.bilibiliSubmissionRepository.findByJobIds(jobIds)
+        : Promise.resolve([]),
+      this.liveSessionService?.getSessionSummariesByJobUuids
+        ? this.liveSessionService
+            .getSessionSummariesByJobUuids(jobUuids)
+            .catch(() => new Map<string, JobLiveSessionSummary>())
+        : Promise.resolve(new Map<string, JobLiveSessionSummary>()),
+    ]);
 
-    for (const submission of submissions) {
-      const summary: JobSubmissionSummary = {
-        id: submission.id,
-        jobId: submission.jobId,
-        title: submission.title,
-        status: submission.status,
-        bvid: submission.bvid,
-        avid: submission.avid,
-        totalParts: submission.totalParts,
-        completedParts: submission.completedParts,
-        lastError: submission.lastError,
-        createdAt: submission.createdAt,
-        updatedAt: submission.updatedAt,
-      };
-
-      const items = submissionsByJobId.get(submission.jobId) || [];
-      items.push(summary);
-      submissionsByJobId.set(submission.jobId, items);
+    const fallbackJobIdsBySessionId = new Map<string, string[]>();
+    for (const job of jobs) {
+      const s = sessionMap.get(job.id);
+      if (!s || !job.jobId) continue;
+      const list = fallbackJobIdsBySessionId.get(s.id) ?? [];
+      list.push(job.jobId);
+      fallbackJobIdsBySessionId.set(s.id, list);
     }
 
-    return jobs.map(job =>
-      Object.assign(job, {
-        submissions: submissionsByJobId.get(job.jobId) || [],
-      })
+    const sessionIds = Array.from(
+      new Set(Array.from(sessionMap.values()).map(s => s.id))
     );
+    const sessionSubmissionsMap =
+      sessionIds.length > 0 &&
+      typeof this.bilibiliSubmissionRepository
+        ?.findSubmissionsByLiveSessionIds === 'function'
+        ? await this.bilibiliSubmissionRepository
+            .findSubmissionsByLiveSessionIds(
+              sessionIds,
+              fallbackJobIdsBySessionId
+            )
+            .catch(() => new Map())
+        : new Map();
+
+    const directByJobId = new Map<string, any[]>();
+    for (const submission of directSubmissions) {
+      const items = directByJobId.get(submission.jobId) || [];
+      items.push(submission);
+      directByJobId.set(submission.jobId, items);
+    }
+
+    return jobs.map(job => {
+      const liveSession = sessionMap.get(job.id) ?? null;
+      const candidateMap = new Map<string, any>();
+
+      for (const sub of directByJobId.get(job.jobId) ?? []) {
+        candidateMap.set(sub.id, sub);
+      }
+      if (liveSession) {
+        for (const sub of sessionSubmissionsMap.get(liveSession.id) ?? []) {
+          candidateMap.set(sub.id, sub);
+        }
+      }
+
+      const summaries: JobSubmissionSummary[] = Array.from(
+        candidateMap.values()
+      )
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        )
+        .map(submission => {
+          const matchedPartIndexes = (submission.parts || [])
+            .filter((part: any) => {
+              if (part.jobId) {
+                return part.jobId === job.jobId;
+              }
+              const keys: string[] = part.s3Keys || [];
+              if (
+                keys.some(
+                  k => k.includes(`/${job.jobId}/`) || k.includes(`/${job.id}/`)
+                )
+              ) {
+                return true;
+              }
+              return submission.jobId === job.jobId;
+            })
+            .map((part: any) => Number(part.index))
+            .filter((n: number) => Number.isFinite(n) && n > 0);
+
+          return {
+            id: submission.id,
+            jobId: submission.jobId,
+            liveSessionId: liveSession?.id ?? null,
+            ...(matchedPartIndexes.length > 0 ? { matchedPartIndexes } : {}),
+            title: submission.title,
+            status: submission.status,
+            bvid: submission.bvid,
+            avid: submission.avid,
+            totalParts: submission.totalParts,
+            completedParts: submission.completedParts,
+            lastError: submission.lastError,
+            createdAt: submission.createdAt,
+            updatedAt: submission.updatedAt,
+          };
+        });
+
+      return Object.assign(job, {
+        submissions: summaries,
+        liveSession,
+      });
+    });
   }
 
   async attachSubmissionSummary<T extends Job>(
     job: T | null
-  ): Promise<(T & { submissions: JobSubmissionSummary[] }) | null> {
+  ): Promise<
+    | (T & {
+        submissions: JobSubmissionSummary[];
+        liveSession?: JobLiveSessionSummary | null;
+      })
+    | null
+  > {
     if (!job) {
       return null;
     }
@@ -535,10 +814,13 @@ export class JobService {
       deletedKeys.push(...batch);
     }
 
-    await this.jobModel.update({ id }, {
-      videoPath: null,
-      danmakuPath: null,
-    } as any);
+    await this.jobModel.update(
+      { id },
+      {
+        videoPath: null,
+        danmakuPath: null,
+      }
+    );
     await this.updateMetadata(id, {
       storageDeleted: true,
       storageDeletedAt: new Date().toISOString(),
@@ -590,9 +872,6 @@ export class JobService {
     );
   }
 
-  /**
-   * 获取任务统计
-   */
   async getStats(): Promise<{
     total: number;
     pending: number;
@@ -614,9 +893,6 @@ export class JobService {
     return { total, pending, recording, processing, completed, failed };
   }
 
-  /**
-   * 清理旧任务
-   */
   async cleanupOldJobs(days = 30): Promise<number> {
     const cutoffDate = dayjs().subtract(days, 'day').toDate();
 
@@ -632,15 +908,6 @@ export class JobService {
     return result.affected || 0;
   }
 
-  /**
-   * 分页获取任务并按日期分组（用于内容浏览）
-   * @param streamerName 主播名称筛选（可选）
-   * @param startDate 开始日期筛选（可选，格式 YYYY-MM-DD）
-   * @param endDate 结束日期筛选（可选，格式 YYYY-MM-DD）
-   * @param minSegmentCount 最小片段数量筛选（可选）
-   * @param limit 每页数量
-   * @param offset 偏移量
-   */
   async findAllGroupedByDate(
     streamerName?: string,
     startDate?: string,
@@ -649,7 +916,6 @@ export class JobService {
     limit = 24,
     offset = 0
   ): Promise<{ groups: Record<string, any[]>; total: number }> {
-    // 构建查询条件
     const queryBuilder = this.jobModel.createQueryBuilder('job');
 
     queryBuilder.select([
@@ -703,12 +969,14 @@ export class JobService {
       .skip(offset);
 
     const [jobs, total] = await queryBuilder.getManyAndCount();
-    const streamerById = await this.findStreamerMapForJobs(jobs);
+    const [streamerById, jobsWithSession] = await Promise.all([
+      this.findStreamerMapForJobs(jobs),
+      this.attachSubmissionSummaries(jobs),
+    ]);
 
-    // 按日期分组
     const groups: Record<string, any[]> = {};
 
-    for (const job of jobs) {
+    for (const job of jobsWithSession) {
       const dateKey = job.startTime
         ? dayjs(job.startTime).format('YYYY-MM-DD')
         : dayjs(job.createdAt).format('YYYY-MM-DD');
@@ -733,15 +1001,14 @@ export class JobService {
         startTime: job.startTime,
         endTime: job.endTime,
         coverUrl: await this.getSafeCoverUrl(job.id, job.coverPath),
+        liveSession: job.liveSession ?? null,
+        submissions: job.submissions ?? [],
       });
     }
 
     return { groups, total };
   }
 
-  /**
-   * 获取所有有录制任务的主播名称列表（用于筛选下拉框）
-   */
   async getStreamerNames(): Promise<string[]> {
     const result = await this.jobModel
       .createQueryBuilder('job')
@@ -881,15 +1148,55 @@ export class JobService {
   }
 
   /**
-   * 获取任务的视频列表
+   * 按上传数组下标解析视频分片键与已记录时长（不依赖额外媒体时间轴表）。
    */
+  async getVideoMedia(
+    id: string,
+    index: number
+  ): Promise<{ s3Key: string; durationMs: number | null } | null> {
+    if (!Number.isInteger(index) || index < 0 || index > 2_147_483_647) {
+      return null;
+    }
+
+    if (typeof this.jobModel.query === 'function') {
+      const [video] = (await this.jobModel.query(
+        `
+          SELECT
+            (metadata -> 'uploadedSegments' ->> $2::int) AS "s3Key",
+            (metadata -> 'segmentDurationsMs' ->> (metadata -> 'uploadedSegments' ->> $2::int)) AS "durationMs"
+          FROM jobs
+          WHERE id = $1
+            AND jsonb_typeof(metadata -> 'uploadedSegments') = 'array'
+            AND jsonb_typeof(metadata -> 'uploadedSegments' -> $2::int) = 'string'
+        `,
+        [id, index]
+      )) as Array<{ s3Key: string; durationMs: string | number | null }>;
+      if (!video?.s3Key?.trim()) return null;
+
+      const ms = Number(video.durationMs);
+      return {
+        s3Key: video.s3Key,
+        durationMs: Number.isSafeInteger(ms) && ms > 0 && ms !== 1000 ? ms : null,
+      };
+    }
+
+    const job = await this.findById(id);
+    const s3Key = job?.metadata?.uploadedSegments?.[index];
+    if (!s3Key || typeof s3Key !== 'string') return null;
+    const ms = Number(job.metadata?.segmentDurationsMs?.[s3Key]);
+    return {
+      s3Key,
+      durationMs: Number.isSafeInteger(ms) && ms > 0 && ms !== 1000 ? ms : null,
+    };
+  }
+
   async getJobVideos(id: string): Promise<any> {
     const job = await this.findById(id);
     if (!job) {
       return null;
     }
 
-    // 从 metadata 获取视频分片信息
+    const durationsByKey = videoDurationByMetadata(job.metadata);
     const uploadedSegments = job.metadata?.uploadedSegments || [];
 
     const rawVideos = uploadedSegments.map((s3Key: string, index: number) => {
@@ -907,26 +1214,39 @@ export class JobService {
     const firstTimestamp =
       rawVideos.find(video => video.timestamp !== null)?.timestamp ?? null;
     const defaultSegmentDuration =
-      rawVideos.length > 0
+      job.metadata?.videoSegmentTargetMs ??
+      (rawVideos.length > 0
         ? Math.max(Math.round(job.duration / rawVideos.length), 10_000)
-        : 10_000;
+        : 10_000);
 
+    let cumulativeMs = 0;
+    const hasRecordedDurations = durationsByKey.size > 0;
     const videos = rawVideos.map((video, index) => {
-      const fallbackStartOffsetMs = index * defaultSegmentDuration;
-      const startOffsetMs =
-        video.timestamp !== null && firstTimestamp !== null
-          ? Math.max(0, video.timestamp - firstTimestamp)
-          : fallbackStartOffsetMs;
+      const recordedDuration = durationsByKey.get(video.s3Key);
+      let startOffsetMs: number;
+      let endOffsetMs: number;
 
-      const nextVideo = rawVideos[index + 1];
-      const derivedEndOffsetMs =
-        nextVideo?.timestamp != null && firstTimestamp !== null
-          ? Math.max(startOffsetMs + 1000, nextVideo.timestamp - firstTimestamp)
-          : startOffsetMs + defaultSegmentDuration;
-      const endOffsetMs =
-        index === rawVideos.length - 1
-          ? Math.max(startOffsetMs + 1000, job.duration || derivedEndOffsetMs)
-          : derivedEndOffsetMs;
+      if (hasRecordedDurations) {
+        const segDur = recordedDuration ?? defaultSegmentDuration;
+        startOffsetMs = cumulativeMs;
+        endOffsetMs = startOffsetMs + segDur;
+        cumulativeMs = endOffsetMs;
+      } else {
+        const fallbackStartOffsetMs = index * defaultSegmentDuration;
+        startOffsetMs =
+          video.timestamp !== null && firstTimestamp !== null
+            ? Math.max(0, video.timestamp - firstTimestamp)
+            : fallbackStartOffsetMs;
+        const nextVideo = rawVideos[index + 1];
+        const derivedEndOffsetMs =
+          nextVideo?.timestamp != null && firstTimestamp !== null
+            ? Math.max(startOffsetMs + 1000, nextVideo.timestamp - firstTimestamp)
+            : startOffsetMs + defaultSegmentDuration;
+        endOffsetMs =
+          index === rawVideos.length - 1
+            ? Math.max(startOffsetMs + 1000, job.duration || derivedEndOffsetMs)
+            : derivedEndOffsetMs;
+      }
 
       return {
         index: video.index,
@@ -934,8 +1254,7 @@ export class JobService {
         s3Key: video.s3Key,
         startOffsetMs,
         endOffsetMs,
-        durationMs: Math.max(1000, endOffsetMs - startOffsetMs),
-        // 播放地址（需要前端通过这个地址请求视频流）
+        durationMs: endOffsetMs - startOffsetMs,
         url: `/api/jobs/${id}/videos/${index}/stream`,
       };
     });
@@ -951,12 +1270,6 @@ export class JobService {
     };
   }
 
-  /**
-   * 合并视频分片
-   * @param id 任务 ID
-   * @param segmentIndexes 要合并的分片索引数组
-   * @returns 合并后的视频信息
-   */
   async mergeVideos(
     id: string,
     segmentIndexes: number[]
@@ -976,23 +1289,19 @@ export class JobService {
       throw new Error('No video segments found');
     }
 
-    // 验证分片索引
     for (const idx of segmentIndexes) {
       if (idx < 0 || idx >= uploadedSegments.length) {
         throw new Error(`Invalid segment index: ${idx}`);
       }
     }
 
-    // 按 index 排序，确保合并顺序正确
     const sortedIndexes = [...segmentIndexes].sort((a, b) => a - b);
-
-    // 获取要合并的分片 s3Key
     const segmentsToMerge = sortedIndexes.map(idx => uploadedSegments[idx]);
 
     return {
-      s3Key: '', // 由调用方填充
-      filename: '', // 由调用方填充
-      segments: segmentsToMerge, // 临时传递
+      s3Key: '',
+      filename: '',
+      segments: segmentsToMerge,
       duration: 0,
       size: 0,
     } as any;

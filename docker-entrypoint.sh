@@ -60,9 +60,13 @@ wait_for_tcp "${REDIS_HOST:-localhost}" "${REDIS_PORT:-6379}" "Redis"
 parse_endpoint_host_port "${S3_ENDPOINT:-}"
 wait_for_tcp "$ENDPOINT_HOST" "$ENDPOINT_PORT" "S3/MinIO"
 
-# 执行数据库迁移
-echo "Running database migrations..."
-node dist/scripts/run-migrations.js
+# 执行数据库迁移（media-worker 角色或显式跳过时不执行迁移，避免多容器并发抢锁）
+if [ "${SKIP_ENTRYPOINT_MIGRATIONS:-false}" != "true" ] && [ "${APP_ROLE:-backend}" != "media-worker" ]; then
+  echo "Running database migrations..."
+  node dist/scripts/run-migrations.js
+else
+  echo "Skipping entrypoint migrations (APP_ROLE=${APP_ROLE:-backend}, SKIP_ENTRYPOINT_MIGRATIONS=${SKIP_ENTRYPOINT_MIGRATIONS:-false})"
+fi
 
 # 启动应用
 echo "Starting application..."

@@ -88,13 +88,27 @@ export class DouyuAdapter implements PlatformAdapter {
 
       const roomInfo = data.room;
 
+      const isShowing =
+        roomInfo.show_status === 1 || roomInfo.show_status === '1';
+      const isVideoLoop =
+        roomInfo.videoLoop === 1 || roomInfo.videoLoop === '1';
+      const isLive = isShowing && !isVideoLoop;
+      const startTime =
+        isLive && roomInfo.show_time
+          ? Number(roomInfo.show_time) * 1000
+          : undefined;
+
       return {
-        isLive: roomInfo.show_status === 1 || roomInfo.show_status === '1',
-        roomId: roomInfo.room_id,
-        streamerId: roomInfo.owner_uid,
+        isLive,
+        roomId: String(roomInfo.room_id ?? streamerId),
+        streamerId: String(roomInfo.owner_uid ?? roomInfo.room_id ?? streamerId),
         title: roomInfo.room_name,
         viewerCount: parseInt(roomInfo.room_biz_all?.hot || '0'),
-        startTime: roomInfo.show_time ? roomInfo.show_time * 1000 : undefined,
+        startTime,
+        platformSessionKey:
+          isLive && startTime
+            ? `douyu:${roomInfo.room_id}:${Math.floor(startTime / 1000)}`
+            : undefined,
       };
     } catch (error) {
       this.logger?.error('Failed to get Douyu streamer status', {
@@ -197,9 +211,13 @@ export class DouyuAdapter implements PlatformAdapter {
     url: string,
     options?: RequestInit
   ): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
     try {
       const response = await fetch(url, {
         ...options,
+        signal: options?.signal ?? controller.signal,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -218,13 +236,19 @@ export class DouyuAdapter implements PlatformAdapter {
         error: error instanceof Error ? error.message : String(error),
       });
       throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   private async fetchText(url: string, options?: RequestInit): Promise<string> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
     try {
       const response = await fetch(url, {
         ...options,
+        signal: options?.signal ?? controller.signal,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -243,6 +267,8 @@ export class DouyuAdapter implements PlatformAdapter {
         error: error instanceof Error ? error.message : String(error),
       });
       throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -437,6 +463,10 @@ export class DouyuAdapter implements PlatformAdapter {
       requestedQuality,
       effectiveQuality: this.mapRateToQuality(actualRate),
       qualityApplied: true,
+      headers: {
+        Origin: 'https://www.douyu.com',
+        Referer: `https://www.douyu.com/${streamerId}`,
+      },
     };
   }
 
@@ -488,6 +518,10 @@ export class DouyuAdapter implements PlatformAdapter {
           : undefined,
       qualityApplied: false,
       note: 'Fell back to Douyu preview stream URL',
+      headers: {
+        Origin: 'https://www.douyu.com',
+        Referer: `https://www.douyu.com/${streamerId}`,
+      },
     };
   }
 

@@ -28,8 +28,38 @@ import { JobService } from '../service/job.service';
 import { StorageService } from '../service/storage.service';
 import {
   formatTranscriptMessages,
+  sanitizeSubtitleText,
   TranscriptExportFormat,
 } from '../utils/transcript-format';
+
+function textPage(query: { limit?: number; offset?: number }) {
+  const limit = Number(query.limit);
+  const offset = Number(query.offset);
+  return {
+    limit: Number.isSafeInteger(limit) && limit > 0 ? limit : 100,
+    offset: Number.isSafeInteger(offset) && offset >= 0 ? offset : 0,
+  };
+}
+
+function optionalFiniteMs(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+async function mapInBatches<T, R>(
+  items: T[],
+  batchSize: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const chunk = items.slice(i, i + batchSize);
+    const chunkRes = await Promise.all(chunk.map(fn));
+    out.push(...chunkRes);
+  }
+  return out;
+}
 
 /**
  * 文本管控 API
@@ -73,9 +103,8 @@ export class TextController {
       types,
       userId,
       keyword,
-      limit = 100,
-      offset = 0,
     } = query;
+    const { limit, offset } = textPage(query);
 
     this.logger.info('Query danmaku', {
       jobId,
@@ -100,10 +129,12 @@ export class TextController {
       return { messages: [], total: 0, hasMore: false };
     }
 
+    const startMs = optionalFiniteMs(startTime);
+    const endMs = optionalFiniteMs(endTime);
     const allMessages = await this.collectDanmakuMessages(
       danmakuIndex.segments,
-      startTime,
-      endTime
+      startMs,
+      endMs
     );
 
     let filteredMessages = allMessages;
@@ -151,9 +182,8 @@ export class TextController {
       endTime,
       speakerId,
       keyword,
-      limit = 100,
-      offset = 0,
     } = query;
+    const { limit, offset } = textPage(query);
 
     this.logger.info('Query transcript', {
       jobId,
@@ -172,6 +202,8 @@ export class TextController {
       return { messages: [], total: 0, hasMore: false };
     }
 
+    const startMs = optionalFiniteMs(startTime);
+    const endMs = optionalFiniteMs(endTime);
     const transcriptIndex = (job.metadata as any)?.transcriptIndex;
     if (
       !transcriptIndex ||
@@ -181,65 +213,21 @@ export class TextController {
       return { messages: [], total: 0, hasMore: false };
     }
 
-    // 从 S3 下载相关分片数据
-    const allMessages: any[] = [];
+    let allMessages = await this.collectTranscriptMessages(
+      transcriptIndex.segments,
+      startMs,
+      endMs
+    );
 
-    // 确定需要下载的分片
-    let segments = transcriptIndex.segments;
-    if (startTime !== undefined || endTime !== undefined) {
-      segments = segments.filter(seg => {
-        const segStart = seg.startTime;
-        const segEnd = seg.endTime;
-        if (startTime !== undefined && segEnd < startTime) return false;
-        if (endTime !== undefined && segStart > endTime) return false;
-        return true;
-      });
+    if (speakerId) {
+      allMessages = allMessages.filter(msg => msg.speaker?.id === speakerId);
     }
 
-    // 下载并解析分片数据
-    for (const segment of segments) {
-      try {
-        const data = await this.storageService.download(segment.s3Key);
-        const lines = data.toString('utf-8').trim().split('\n');
-        const messages = lines
-          .filter(line => line.length > 0)
-          .map(line => JSON.parse(line));
-
-        // 应用筛选条件
-        let filteredMessages = messages;
-
-        // 时间范围筛选
-        if (startTime !== undefined || endTime !== undefined) {
-          filteredMessages = filteredMessages.filter(msg => {
-            if (startTime !== undefined && msg.timestamp < startTime)
-              return false;
-            if (endTime !== undefined && msg.timestamp > endTime) return false;
-            return true;
-          });
-        }
-
-        // 说话人筛选
-        if (speakerId) {
-          filteredMessages = filteredMessages.filter(
-            msg => msg.speaker?.id === speakerId
-          );
-        }
-
-        // 关键词搜索
-        if (keyword) {
-          const lowerKeyword = keyword.toLowerCase();
-          filteredMessages = filteredMessages.filter(msg =>
-            msg.text?.toLowerCase().includes(lowerKeyword)
-          );
-        }
-
-        allMessages.push(...filteredMessages);
-      } catch (error) {
-        this.logger.warn('Failed to download transcript segment', {
-          segmentId: segment.segmentId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+    if (keyword) {
+      const lowerKeyword = keyword.toLowerCase();
+      allMessages = allMessages.filter(msg =>
+        msg.text?.toLowerCase().includes(lowerKeyword)
+      );
     }
 
     // 分页
@@ -662,34 +650,45 @@ export class TextController {
 
     const allMessages: TranscriptMessage[] = [];
 
-    for (const segment of selectedSegments) {
+    const batches = await mapInBatches(selectedSegments, 8, async segment => {
       try {
         const data = await this.storageService.download(segment.s3Key);
         const lines = data.toString('utf-8').trim().split('\n');
-        const messages = lines
-          .filter(line => line.length > 0)
-          .map(line => JSON.parse(line) as TranscriptMessage);
-
-        const filteredMessages =
-          startTime !== undefined || endTime !== undefined
-            ? messages.filter(message => {
-                if (startTime !== undefined && message.timestamp < startTime) {
-                  return false;
-                }
-                if (endTime !== undefined && message.timestamp > endTime) {
-                  return false;
-                }
-                return true;
-              })
-            : messages;
-
-        allMessages.push(...filteredMessages);
+        const parsedMessages: TranscriptMessage[] = [];
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const parsed = JSON.parse(line) as TranscriptMessage;
+          const cleanText = sanitizeSubtitleText(parsed.text);
+          if (!cleanText) continue;
+          const chunkOffset =
+            typeof (parsed.raw as any)?.chunkStartMs === 'number' &&
+            Number.isFinite((parsed.raw as any).chunkStartMs)
+              ? Math.max(0, Math.round((parsed.raw as any).chunkStartMs))
+              : null;
+          const timestamp =
+            chunkOffset !== null
+              ? Math.max(0, Math.round(segment.startTime) + chunkOffset)
+              : parsed.timestamp;
+          if (startTime !== undefined && timestamp < startTime) continue;
+          if (endTime !== undefined && timestamp > endTime) continue;
+          parsedMessages.push({
+            ...parsed,
+            text: cleanText,
+            timestamp,
+          });
+        }
+        return parsedMessages;
       } catch (error) {
         this.logger.warn('Failed to download transcript segment', {
           segmentId: segment.segmentId,
           error: error instanceof Error ? error.message : String(error),
         });
+        return [] as TranscriptMessage[];
       }
+    });
+
+    for (const batch of batches) {
+      allMessages.push(...batch);
     }
 
     return allMessages.sort((left, right) => left.timestamp - right.timestamp);
